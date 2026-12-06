@@ -810,6 +810,46 @@ int dislmdb_env_open(DISLMDB_env *env, const DISLMDB_env_config *config)
     return DISLMDB_SUCCESS;
 }
 
+#define DISLMDB_SOLO_PATH_MAX 4096u
+#define DISLMDB_SOLO_DEFAULT_MAXDBS 16u
+
+int dislmdb_env_open_solo(DISLMDB_env *env, const char *path, uint32_t maxdbs,
+                          size_t mapsize, bool enable_acl)
+{
+    if (!env || !path || env->magic != DISLMDB_MAGIC) {
+        return DISLMDB_ERR_INVALID_PARAMETER;
+    }
+    size_t plen = strnlen(path, DISLMDB_SOLO_PATH_MAX);
+    if (plen == 0 || plen >= DISLMDB_SOLO_PATH_MAX) {
+        return DISLMDB_ERR_INVALID_PARAMETER;
+    }
+    char *path_copy = malloc(plen + 1u);
+    if (!path_copy) {
+        return DISLMDB_ERR_MEMORY_ERROR;
+    }
+    memcpy(path_copy, path, plen + 1u);
+
+    DISLMDB_env_config cfg;
+    int rc = dislmdb_env_config_init(&cfg);
+    if (rc == DISLMDB_SUCCESS) {
+        cfg.path = path_copy;
+        cfg.mode = 0600;
+        cfg.maxdbs = maxdbs ? maxdbs : DISLMDB_SOLO_DEFAULT_MAXDBS;
+        if (mapsize != 0) {
+            cfg.mapsize = mapsize;
+        }
+        cfg.consensus.mechanism = DISLMDB_CONSENSUS_SOLO;
+        cfg.network.local_port = 0;
+        cfg.enable_acl = enable_acl;
+        rc = dislmdb_env_open(env, &cfg);
+        if (rc == DISLMDB_SUCCESS) {
+            env->config.path = NULL; /* caller-owned copy is freed below */
+        }
+    }
+    free(path_copy);
+    return rc;
+}
+
 void dislmdb_env_close(DISLMDB_env *env)
 {
     if (!env || env->magic != DISLMDB_MAGIC) {

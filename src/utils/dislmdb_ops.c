@@ -587,6 +587,22 @@ int dislmdb_put_versioned(DISLMDB_txn *txn, MDB_dbi dbi, MDB_val *key,
     return rc;
 }
 
+int dislmdb_get(DISLMDB_txn *txn, MDB_dbi dbi, MDB_val *key, MDB_val *data_out)
+{
+    if (!txn || txn->magic != DISLMDB_MAGIC || !key || !data_out) {
+        return DISLMDB_ERR_INVALID_PARAMETER;
+    }
+    if (!txn->mdb_txn) {
+        return DISLMDB_ERR_NOT_INITIALIZED;
+    }
+    int arc = dislmdb_acl_require_key(txn->env, DISLMDB_ACL_READ, key->mv_data,
+                                      key->mv_size);
+    if (arc != DISLMDB_SUCCESS) {
+        return arc;
+    }
+    return mdb_get(txn->mdb_txn, dbi, key, data_out);
+}
+
 int dislmdb_get_versioned(DISLMDB_txn *txn, MDB_dbi dbi, MDB_val *key,
                           uint64_t *version_out, void *data_out, size_t *data_cap)
 {

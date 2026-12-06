@@ -67,6 +67,16 @@ latex/
 xml/
 man/
 
+# Language bindings: build output / caches
+bindings/ts/node_modules/
+bindings/ts/dist/
+bindings/python/**/__pycache__/
+bindings/python/*.egg-info/
+bindings/python/build/
+bindings/python/dislmdb/_lib/
+bindings/ts/_lib/
+bindings/rust/target/
+
 # Package files
 *.tar.gz
 *.tar.bz2

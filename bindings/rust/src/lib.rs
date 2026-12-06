@@ -120,9 +120,9 @@ mod ffi {
             data_out: *mut c_void,
             data_cap: *mut usize,
         ) -> c_int;
-        pub fn dislmdb_get_lmdb_txn(txn: *mut DislmdbTxn) -> *mut c_void;
-        pub fn mdb_get(
-            txn: *mut c_void,
+        /// ACL-enforcing point read (key-scoped READ); never use raw `mdb_get`.
+        pub fn dislmdb_get(
+            txn: *mut DislmdbTxn,
             dbi: c_uint,
             key: *mut MdbVal,
             data: *mut MdbVal,
@@ -590,8 +590,7 @@ impl Env {
             mv_size: 0,
             mv_data: ptr::null_mut(),
         };
-        let mtxn = unsafe { ffi::dislmdb_get_lmdb_txn(txn) };
-        rc = unsafe { ffi::mdb_get(mtxn, dbi, &mut k, &mut v) };
+        rc = unsafe { ffi::dislmdb_get(txn, dbi, &mut k, &mut v) };
         let out = if rc == 0 {
             Ok(Some(copy_mdb(&v)))
         } else if rc == ffi::MDB_NOTFOUND {

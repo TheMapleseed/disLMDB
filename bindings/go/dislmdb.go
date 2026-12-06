@@ -259,8 +259,8 @@ func (e *Env) Get(db string, key []byte) ([]byte, error) {
 	}
 	k := mdbVal(key)
 	var v C.MDB_val
-	mtxn := C.dislmdb_get_lmdb_txn(txn)
-	rc := C.mdb_get(mtxn, dbi, &k, &v)
+	// dislmdb_get enforces the key-scoped READ ACL (raw mdb_get would bypass it).
+	rc := C.dislmdb_get(txn, dbi, &k, &v)
 	if rc == C.MDB_NOTFOUND {
 		return nil, nil
 	}

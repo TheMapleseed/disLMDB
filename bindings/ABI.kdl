@@ -25,11 +25,13 @@ abi version="1.0" {
     fn dislmdb_env_config_init
     fn dislmdb_env_create
     fn dislmdb_env_open
+    fn dislmdb_env_open_solo
     fn dislmdb_env_close
     fn dislmdb_txn_begin
     fn dislmdb_txn_commit
     fn dislmdb_txn_abort
     fn dislmdb_dbi_open
+    fn dislmdb_get
     fn dislmdb_put
     fn dislmdb_del
     fn dislmdb_index_put
@@ -92,6 +94,15 @@ abi version="1.0" {
     // Reserved DBI names (__*) rejected from app open / oplog / forward.
     // network.local_port 0 = ephemeral bind (not remapped to 9876).
     // Bindings Open() force SOLO + port 0; C config_init still defaults PBFT.
+    // dislmdb_env_open_solo(env, path, maxdbs, mapsize, enable_acl): layout-
+    // independent SOLO open (port 0, file mode 0600) for FFI bindings (Python,
+    // TypeScript) that must not depend on DISLMDB_env_config offsets.
+    // dislmdb_get enforces key-scoped READ ACL; raw mdb_get on
+    // dislmdb_get_lmdb_txn bypasses ACL — bindings must use dislmdb_get.
+    // bindings/python (ctypes) and bindings/ts (node:ffi, Node >= 26.1) are
+    // dependency-free, validate inputs client-side, and load libdislmdb only
+    // from $DISLMDB_LIB, a bundled _lib/, or <repo>/build/lib (ownership and
+    // permission checked); never CWD or *LD_LIBRARY_PATH.
     // Multi-peer PBFT rejects unsigned messages without a cluster key.
     // Raft InstallSnapshot restore preserves __* sub-DB roots on main DBI.
   }

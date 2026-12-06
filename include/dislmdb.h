@@ -356,6 +356,22 @@ int dislmdb_env_create(DISLMDB_env **env);
 int dislmdb_env_open(DISLMDB_env *env, const DISLMDB_env_config *config);
 
 /**
+ * @brief Open a single-process SOLO environment without touching
+ *        @ref DISLMDB_env_config (layout-independent; for FFI bindings).
+ *
+ * Forces @ref DISLMDB_CONSENSUS_SOLO, ephemeral @c network.local_port = 0, and
+ * LMDB file mode 0600. @p path must be an existing directory (LMDB rule); the
+ * string is copied and need not outlive the call.
+ *
+ * @param maxdbs   Named DBI budget (0 = 16).
+ * @param mapsize  LMDB map size in bytes (0 = library default).
+ * @param enable_acl Enable ACL/RBAC enforcement (persisted; see config).
+ * @return 0 on success, non-zero on error (@p env remains closed/closeable).
+ */
+int dislmdb_env_open_solo(DISLMDB_env *env, const char *path, uint32_t maxdbs,
+                          size_t mapsize, bool enable_acl);
+
+/**
  * @brief Close a distributed environment
  * 
  * @param env The environment handle
@@ -695,6 +711,17 @@ typedef int (*dislmdb_index_scan_cb)(const MDB_val *secondary_key,
 int dislmdb_index_scan(DISLMDB_txn *txn, MDB_dbi primary_dbi, MDB_dbi index_dbi,
                        const MDB_val *start_key, const MDB_val *prefix,
                        size_t limit, dislmdb_index_scan_cb cb, void *user);
+
+/**
+ * @brief ACL-enforcing point read (key-scoped READ when enable_acl).
+ *
+ * Prefer this over raw @c mdb_get on @ref dislmdb_get_lmdb_txn, which bypasses
+ * ACL. @p data_out points into the LMDB map and is valid until the end of
+ * @p txn (copy before commit/abort).
+ *
+ * @return 0, @c MDB_NOTFOUND, @ref DISLMDB_ERR_NOT_AUTHORIZED, or other error.
+ */
+int dislmdb_get(DISLMDB_txn *txn, MDB_dbi dbi, MDB_val *key, MDB_val *data_out);
 
 /**
  * @brief Versioned put: stores BE-u64 @p version then @p data.

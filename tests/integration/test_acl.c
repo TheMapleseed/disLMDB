@@ -44,6 +44,32 @@ static int try_put(DISLMDB_env *env, const char *ks, const char *vs)
     return dislmdb_txn_commit(txn);
 }
 
+/* ACL-enforcing read via dislmdb_get; copies the value into out (NUL-term). */
+static int try_get(DISLMDB_env *env, const char *ks, char *out, size_t cap)
+{
+    DISLMDB_txn *txn = NULL;
+    int rc = dislmdb_txn_begin(env, NULL, MDB_RDONLY, &txn);
+    if (rc != 0) {
+        return rc;
+    }
+    MDB_dbi dbi;
+    rc = dislmdb_dbi_open(txn, "kv", 0, &dbi);
+    if (rc != 0) {
+        dislmdb_txn_abort(txn);
+        return rc;
+    }
+    MDB_val k = {.mv_size = strlen(ks), .mv_data = (void *)ks};
+    MDB_val v = {0, NULL};
+    rc = dislmdb_get(txn, dbi, &k, &v);
+    if (rc == 0 && out && cap > 0) {
+        size_t n = v.mv_size < cap - 1 ? v.mv_size : cap - 1;
+        memcpy(out, v.mv_data, n);
+        out[n] = '\0';
+    }
+    dislmdb_txn_abort(txn);
+    return rc;
+}
+
 int main(void)
 {
     test_ctx_t ctx;
@@ -91,6 +117,19 @@ int main(void)
     EXPECT_EQ_INT(&ctx, "bob_grant_deny",
                   dislmdb_acl_grant(env, "carol", DISLMDB_ACL_READ),
                   DISLMDB_ERR_NOT_AUTHORIZED);
+
+    {
+        char got[8] = {0};
+        EXPECT_EQ_INT(&ctx, "bob_get_ok", try_get(env, "k", got, sizeof(got)), 0);
+        EXPECT_STREQ(&ctx, "bob_get_val", got, "v");
+        EXPECT_EQ_INT(&ctx, "as_mallory",
+                      dislmdb_acl_set_principal(env, "mallory"), 0);
+        EXPECT_EQ_INT(&ctx, "mallory_get_deny",
+                      try_get(env, "k", got, sizeof(got)),
+                      DISLMDB_ERR_NOT_AUTHORIZED);
+        EXPECT_EQ_INT(&ctx, "as_bob_back",
+                      dislmdb_acl_set_principal(env, "bob"), 0);
+    }
 
     const uint8_t bc[] = {0x0A, 0x0B, 0x0C};
     EXPECT_EQ_INT(&ctx, "bob_bc_store_deny",
@@ -283,6 +322,35 @@ int main(void)
                   dislmdb_acl_grant(env, "x", DISLMDB_ACL_ALL),
                   DISLMDB_ERR_INVALID_OPERATION);
     EXPECT_EQ_INT(&ctx, "put_off", try_put(env, "k", "v"), 0);
+    dislmdb_env_close(env);
+    rm_rf(DBPATH);
+
+    /* dislmdb_env_open_solo: layout-independent SOLO open used by bindings. */
+    mkdir(DBPATH, 0700);
+    EXPECT_EQ_INT(&ctx, "solo_create", dislmdb_env_create(&env), 0);
+    EXPECT_EQ_INT(&ctx, "solo_null_path",
+                  dislmdb_env_open_solo(env, NULL, 4, 0, false),
+                  DISLMDB_ERR_INVALID_PARAMETER);
+    EXPECT_EQ_INT(&ctx, "solo_empty_path",
+                  dislmdb_env_open_solo(env, "", 4, 0, false),
+                  DISLMDB_ERR_INVALID_PARAMETER);
+    EXPECT_EQ_INT(&ctx, "solo_open",
+                  dislmdb_env_open_solo(env, DBPATH, 4, 8 * 1024 * 1024, true),
+                  0);
+    EXPECT_EQ_INT(&ctx, "solo_acl_enforced", try_put(env, "k", "v"),
+                  DISLMDB_ERR_NOT_AUTHORIZED);
+    EXPECT_EQ_INT(&ctx, "solo_principal",
+                  dislmdb_acl_set_principal(env, "root"), 0);
+    EXPECT_EQ_INT(&ctx, "solo_bootstrap",
+                  dislmdb_acl_grant(env, "root", DISLMDB_ACL_ALL), 0);
+    EXPECT_EQ_INT(&ctx, "solo_put", try_put(env, "k", "v"), 0);
+    {
+        char got[8] = {0};
+        EXPECT_EQ_INT(&ctx, "solo_get", try_get(env, "k", got, sizeof(got)), 0);
+        EXPECT_STREQ(&ctx, "solo_val", got, "v");
+        EXPECT_EQ_INT(&ctx, "solo_get_missing",
+                      try_get(env, "absent", got, sizeof(got)), MDB_NOTFOUND);
+    }
     dislmdb_env_close(env);
     rm_rf(DBPATH);
     return test_end(&ctx);

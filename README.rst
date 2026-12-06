@@ -209,7 +209,8 @@ What works today
        oplog ring
    * - **Bindings**
      - C ABI (``bindings/ABI.kdl``), Rust crate (``bindings/rust``), Go cgo
-       module (``bindings/go``)
+       module (``bindings/go``), strict TypeScript (``bindings/ts``), secure
+       Python (``bindings/python``)
    * - **Discovery**
      - HELLO/JOIN mesh engage before Raft elections
    * - **Test lanes**
@@ -250,7 +251,7 @@ WAL sync policy.
 Language bindings
 -----------------
 
-All three surfaces consume the same C ABI (`bindings/ABI.kdl <bindings/ABI.kdl>`_).
+All five surfaces consume the same C ABI (`bindings/ABI.kdl <bindings/ABI.kdl>`_).
 ``make pc`` writes ``build/dislmdb.pc`` for pkg-config consumers.
 
 .. list-table::
@@ -269,14 +270,34 @@ All three surfaces consume the same C ABI (`bindings/ABI.kdl <bindings/ABI.kdl>`
    * - **Go module**
      - `bindings/go <bindings/go>`_ (cgo)
      - ``make go-bindings`` after ``make lib`` (soft-skips if ``go`` missing)
+   * - **TypeScript**
+     - `bindings/ts <bindings/ts>`_ (strict, zero dependencies, ``node:ffi``)
+     - ``make ts-bindings`` after ``make lib`` (needs Node >= 26.1; soft-skips)
+   * - **Python**
+     - `bindings/python <bindings/python>`_ (``ctypes``, no dependencies)
+     - ``make py-bindings`` after ``make lib`` (Python >= 3.9; soft-skips)
 
-Both high-level bindings link the **native** shared library (not pure Rust /
-pure Go). Build ``libdislmdb`` first; rpath is wired for local ``build/lib``.
+All high-level bindings link the **native** shared library (not pure
+Rust / Go / JS / Python). Build ``libdislmdb`` first; rpath is wired for local
+``build/lib`` for Rust and Go.
 
-``Env::open`` / ``dislmdb.Open`` force **``DISLMDB_CONSENSUS_SOLO``** and
-``network.local_port = 0`` (OS ephemeral bind). C ``dislmdb_env_config_init``
-still defaults to **PBFT** + port **9876** — set SOLO (and optionally port 0)
-explicitly in C, as in the quick start below.
+``Env::open`` / ``dislmdb.Open`` / ``Env.open`` force
+**``DISLMDB_CONSENSUS_SOLO``** and ``network.local_port = 0`` (OS ephemeral
+bind). C ``dislmdb_env_config_init`` still defaults to **PBFT** + port **9876**
+— set SOLO (and optionally port 0) explicitly in C, as in the quick start
+below. The TypeScript and Python bindings use ``dislmdb_env_open_solo`` so they
+never depend on ``DISLMDB_env_config`` struct layout, and read through
+``dislmdb_get``, which enforces the key-scoped READ ACL (raw ``mdb_get`` on
+``dislmdb_get_lmdb_txn`` bypasses ACL).
+
+TypeScript and Python security posture: ``libdislmdb`` is loaded only from
+``$DISLMDB_LIB`` (absolute), a bundled ``_lib/``, or ``<repo>/build/lib`` — and
+must be a regular file owned by you or root that is not group/world-writable
+(never the CWD or ``*LD_LIBRARY_PATH``). Keys, values and ACL names are validated
+before reaching C (bounds, charset, ``u64`` versions, permission masks), DBI
+names beginning ``__`` are refused, databases are created ``0700`` / files
+``0600``, errors never echo keys or values, and ``index_scan`` defaults to
+``limit=1000`` (``0`` = explicit unlimited).
 
 Rust (crate)
 ~~~~~~~~~~~~
@@ -309,6 +330,37 @@ Go (module)
    rows, _ := env.IndexScan("entities", "idx_name", []byte("a"), 0)
    _ = env.ACLRoleDefine("writer", "", dislmdb.ACLRead|dislmdb.ACLWrite)
 
+TypeScript (strict, Node >= 26.1)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: typescript
+
+   import { Env, Perm } from "dislmdb";
+
+   using env = Env.open(path, { enableAcl: true, maxDbs: 8 });
+   env.setPrincipal("alice");
+   env.aclGrant("alice", Perm.ALL);
+   env.indexPut("entities", "idx_name", enc("u1"), enc("alice"), enc("alice"));
+   const hit = env.indexGet("entities", "idx_name", enc("alice"));
+   const rows = env.indexScan("entities", "idx_name", { prefix: enc("a"), limit: 100 });
+   env.putVersioned("lww", enc("k"), enc("v"), 7n);   // u64 versions are bigint
+
+Python (>= 3.9)
+~~~~~~~~~~~~~~~
+
+.. code-block:: python
+
+   import dislmdb
+   from dislmdb import Env, Perm
+
+   with Env.open(path, enable_acl=True, max_dbs=8) as env:
+       env.set_principal("alice")
+       env.acl_grant("alice", Perm.ALL)
+       env.index_put("entities", "idx_name", b"u1", b"alice", b"alice")
+       hit = env.index_get("entities", "idx_name", b"alice")
+       rows = env.index_scan("entities", "idx_name", prefix=b"a", limit=100)
+       env.put_versioned("lww", b"k", b"v", 7)
+
 Requirements
 ------------
 
@@ -318,6 +370,8 @@ Requirements
 - ``uuid`` on Linux; POSIX OS
 - Optional: Rust toolchain (edition 2024) for ``make rust-bindings``
 - Optional: Go 1.22+ for ``make go-bindings``
+- Optional: Node >= 26.1 + npm for ``make ts-bindings`` (uses built-in ``node:ffi``)
+- Optional: Python >= 3.9 for ``make py-bindings`` (stdlib only)
 - Makefile primary; CMake 3.16+ optional
 
 Build & test
@@ -337,6 +391,8 @@ Build & test
    make check           # sandbox + unit + integration (+ e2e)
    make rust-bindings
    make go-bindings     # soft-skip if go absent
+   make ts-bindings     # soft-skip if node >= 26 absent
+   make py-bindings     # soft-skip if python3 absent
    make pc              # build/dislmdb.pc
 
 .. list-table::
@@ -676,7 +732,8 @@ Architecture
    (``src/network/``)
 4. **Storage** — LMDB mmap + meta DBI persist (``src/utils/dislmdb_persist.c``)
 5. **ACL / indexes / versioned** — ``src/utils/dislmdb_acl.c``, ``dislmdb_ops.c``
-6. **Bindings** — ``bindings/ABI.kdl``, ``bindings/rust``, ``bindings/go``
+6. **Bindings** — ``bindings/ABI.kdl``, ``bindings/rust``, ``bindings/go``,
+   ``bindings/ts``, ``bindings/python``
 7. **Tools / e2e** — ``tools/dislmdb_admin.c``, ``tests/e2e/``
 
 .. code-block:: text
@@ -828,7 +885,7 @@ Package layout (high level)
    src/               Core env, network, ops, ACL, persist, LMDB
    Enhanced-Raft-mechanism/
    Enhanced-PBFT-mechanism/
-   bindings/          ABI.kdl, rust/, go/
+   bindings/          ABI.kdl, rust/, go/, ts/, python/
    docs/              *.kdl playbooks (kv, acl, geo, backup, soak)
    tools/             dislmdb_admin
    examples/          basic / distributed / bytecode

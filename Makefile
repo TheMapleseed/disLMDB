@@ -136,7 +136,7 @@ E2E_RUNNER := $(BINDIR)/e2e_runner
 
 .PHONY: all dirs lib mbedtls examples test-bins check check-sandbox check-integration \
         check-orb check-stress orb-bins unit unit-sandbox rig integration e2e test \
-        clean smoke-example pc rust-bindings
+        clean smoke-example pc rust-bindings go-bindings py-bindings ts-bindings
 
 # Default: build + sandbox-safe suite (works under Cursor agent sandbox)
 all: lib examples test-bins check-sandbox
@@ -560,6 +560,24 @@ go-bindings: lib
 	  cd bindings/go && go test; \
 	else \
 	  echo "go-bindings: go toolchain not found — skipped (bindings/go sources still present)"; \
+	fi
+
+# Secure Python binding (ctypes, stdlib-only tests); requires `make lib` first
+py-bindings: lib
+	@if command -v python3 >/dev/null 2>&1; then \
+	  cd bindings/python && python3 -B -m unittest discover -s tests; \
+	else \
+	  echo "py-bindings: python3 not found — skipped (bindings/python sources still present)"; \
+	fi
+
+# Strict TypeScript binding (zero-dependency node:ffi, Node >= 26.1); requires
+# `make lib` first. Soft-skip when node/npm are missing or too old.
+ts-bindings: lib
+	@if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 \
+	   && node -e 'process.exit(+(parseInt(process.versions.node)<26))' 2>/dev/null; then \
+	  cd bindings/ts && npm ci --ignore-scripts && npm test; \
+	else \
+	  echo "ts-bindings: node >= 26 / npm not found — skipped (bindings/ts sources still present)"; \
 	fi
 
 clean:
