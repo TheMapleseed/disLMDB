@@ -137,13 +137,81 @@ Raft or Enhanced-PBFT consensus, TCP/UDP/BOTH/QUIC transports, mTLS 1.3, and
 layered crypto (transport HMAC/AEAD + optional mTLS; PBFT digests/MACs via
 Time-Variant BLAKE3). Storage remains LMDB’s mmap’d B+tree.
 
-**Status:** Phases A–N of the product roadmap are **complete**. The C ABI, Rust
-crate, Go module, admin CLI, e2e goldens, and soak gates are locked in.
-Optional follow-ups (re-measure SLOs on new CI hosts, publish crate/module to
-private registries, commit session work) are operational — not unfinished
-product gaps. Tracked in `TODO.md <TODO.md>`_.
+**Status (2026-12-07):** Phases A–N of the product roadmap are **complete**, and
+the current tree is **verified on macOS (arm64), Linux arm64 and Linux x86_64**
+— Clang only, zero warnings. The C ABI, Rust crate, Go module, admin CLI, e2e
+goldens, and soak gates are locked in. See `Verification status`_ below and the
+full procedures in `tests/testing.rst <tests/testing.rst>`_. Optional follow-ups
+(re-measure SLOs on new CI hosts, publish crate/module to private registries)
+are operational — not unfinished product gaps. Tracked in `TODO.md <TODO.md>`_.
 
 Proprietary software — The Mapleseed Inc. Commercial license required.
+
+Verification status
+-------------------
+
+Last full verification: **2026-12-07**, Clang 18 (Linux) / Apple Clang (macOS).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 44 18 18 20
+
+   * - Check
+     - macOS arm64
+     - Linux arm64
+     - Linux x86_64
+   * - ``make check`` — 52 suites, e2e 6/6, 0 warnings
+     - pass
+     - pass
+     - pass
+   * - ``make check-install`` (pkg-config consumer)
+     - pass
+     - pass
+     - pass
+   * - CMake Release build + install + ``find_package`` consumer
+     - pass
+     - pass
+     - pass
+   * - Python / Go / Rust bindings
+     - pass
+     - pass
+     - pass
+   * - Raft fault loop (leader kill, fault, fault tolerance, TCP) ×5
+     - not run
+     - 20/20
+     - 20/20
+
+Recent hardening, all covered by the suites above:
+
+- **Mbed TLS 3.6.8 LTS** (upgraded from 3.6.2). mTLS clients now always make an
+  explicit hostname-verification decision, as 3.6.3+ requires; certificate
+  verification stays mandatory.
+- **Raft leader no-op** (§8): a new leader commits an empty entry in its own
+  term before serving. Reserved entries never reach the state machine and cannot
+  be proposed; replication progress reported by a peer is clamped to the
+  leader's log.
+- **Exactly-once write forwarding** (``SYN3``): forwarded writes carry a
+  ``(term, session, seq, origin)`` ID. The state machine de-duplicates replays in
+  the same LMDB transaction; the dedupe table is replicated, snapshotted and
+  pruned deterministically. Followers re-forward immediately on a leader change.
+- **QUIC key update** (RFC 9001 §6): 1-RTT keys rotate after 2\ :sup:`22`
+  packets, and the connection is closed rather than exceed the 2\ :sup:`23`
+  AEAD confidentiality limit.
+- **Build:** Clang-only enforced in Makefile and CMake; CMake links the vendored
+  Mbed TLS once (no duplicate-library linker warning).
+- **Orb lane:** the test admin port is published on ``127.0.0.1`` only.
+
+Upgrade notes:
+
+- **Upgrade every node together.** An older leader cannot parse ``SYN3``
+  forwarded writes, and an older peer does not implement QUIC key update.
+- **Rotate any ``cluster_key``** that was ever stored in a committed debug
+  database; such files are now git-ignored but remain in history.
+- The **TypeScript binding is experimental**; it is not part of the verified
+  bindings above.
+
+Testing procedures — layers, commands, release checklist, writing and triaging
+tests — live in `tests/testing.rst <tests/testing.rst>`_.
 
 What works today
 ----------------
@@ -214,8 +282,9 @@ What works today
    * - **Discovery**
      - HELLO/JOIN mesh engage before Raft elections
    * - **Test lanes**
-     - Sandbox / unit / rig / integration / e2e (01–06) / orb / stress / QUIC
-       soak / SLO baseline
+     - Sandbox / unit / rig / integration / e2e (01–06) / install / orb /
+       Linux container verify / stress / QUIC soak / SLO baseline — see
+       `tests/testing.rst <tests/testing.rst>`_
 
 Durability (honest)
 -------------------
@@ -396,6 +465,14 @@ Build & test
    make ts-bindings     # soft-skip if node >= 26 absent
    make py-bindings     # soft-skip if python3 absent
    make pc              # build/dislmdb.pc
+
+   # Linux arm64 / x86_64 in a Clang-only container (Docker or OrbStack):
+   tests/linux/run.sh arm64
+   tests/linux/run.sh amd64
+
+Every command above, the release checklist, and how to write and triage tests
+are documented in `tests/testing.rst <tests/testing.rst>`_. The suite gate is
+``make check``; a release additionally requires the Linux runs.
 
 Install & consume
 ~~~~~~~~~~~~~~~~~
@@ -918,7 +995,8 @@ Package layout (high level)
    docs/              *.kdl playbooks (kv, acl, geo, backup, soak)
    tools/             dislmdb_admin
    examples/          basic / distributed / bytecode
-   tests/             unit, rig, integration, e2e, orb
+   tests/             unit, rig, integration, e2e, install, orb, linux
+                      (procedures: tests/testing.rst)
    third_party/       mbedtls
 
 Attribution
@@ -962,7 +1040,9 @@ Tracked in `TODO.md <TODO.md>`_: **Phases A–N complete.**
      - Go query/RBAC parity
 
 Not product gaps: re-run ``make measure-slos`` on new hardware; private registry
-publish of Rust/Go packages; git commit/push when you ask.
+publish of Rust/Go packages; git commit/push when you ask. The 2026-12-07
+hardening pass (Mbed TLS 3.6.8, Raft leader no-op, ``SYN3`` exactly-once
+forwarding, QUIC key update) is recorded under `Verification status`_.
 
 License
 -------

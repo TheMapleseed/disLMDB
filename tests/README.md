@@ -1,5 +1,9 @@
 # DisLMDB Test Suites
 
+Full procedures (release checklist, Linux verification, writing and triaging
+tests) are in [`testing.rst`](testing.rst); project overview in
+[`../README.rst`](../README.rst).
+
 The default build (`make` / CMake `build_and_test`) compiles the library and **runs every suite below**.
 
 ## Layout
