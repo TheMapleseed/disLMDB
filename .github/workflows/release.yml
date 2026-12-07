@@ -1,0 +1,107 @@
+# Release: on a `vX.Y.Z` tag, build + test on each platform, package a DESTDIR
+# tree for /usr/local plus the source archive, and publish them with SHA-256
+# sums. GitHub Actions only accepts YAML, so this is the one place the repo
+# cannot use KDL. Actions are pinned to commit SHAs (tag in trailing comment).
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tag must match include/dislmdb.h version
+        run: |
+          h=include/dislmdb.h
+          v=$(printf '%s.%s.%s' \
+            "$(sed -n 's/^#define DISLMDB_VERSION_MAJOR \([0-9]*\).*/\1/p' $h)" \
+            "$(sed -n 's/^#define DISLMDB_VERSION_MINOR \([0-9]*\).*/\1/p' $h)" \
+            "$(sed -n 's/^#define DISLMDB_VERSION_PATCH \([0-9]*\).*/\1/p' $h)")
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match header version v$v" >&2
+            exit 1
+          fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Install system packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config uuid-dev \
+            libssl-dev zlib1g-dev
+
+      - name: Build and test
+        run: |
+          make lib
+          make check-sandbox
+          make check-install
+
+      - name: Package (DESTDIR layout for /usr/local)
+        run: |
+          os=$(uname -s | tr '[:upper:]' '[:lower:]')
+          arch=$(uname -m)
+          name="dislmdb-${VERSION}-${os}-${arch}"
+          mkdir -p dist
+          make install DESTDIR="$PWD/stage" PREFIX=/usr/local
+          tar -C stage -czf "dist/${name}.tar.gz" .
+          (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # placeholder-replaced-below
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Source archive
+        run: |
+          git archive --format=tar.gz --prefix="dislmdb-${GITHUB_REF_NAME#v}/" \
+            -o "dist/dislmdb-${GITHUB_REF_NAME#v}-src.tar.gz" "$GITHUB_REF_NAME"
+          (cd dist && shasum -a 256 "dislmdb-${GITHUB_REF_NAME#v}-src.tar.gz" \
+            > "dislmdb-${GITHUB_REF_NAME#v}-src.tar.gz.sha256")
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "DisLMDB ${GITHUB_REF_NAME#v}" \
+            --generate-notes --verify-tag

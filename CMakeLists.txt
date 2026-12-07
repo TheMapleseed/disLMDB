@@ -1,5 +1,47 @@
 cmake_minimum_required(VERSION 3.16)
-project(DisLMDB VERSION 0.1.0 LANGUAGES C)
+
+# Single version source of truth: include/dislmdb.h (DISLMDB_VERSION_*).
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/include/dislmdb.h" DISLMDB_HEADER_TEXT)
+foreach(_part MAJOR MINOR PATCH)
+    string(REGEX MATCH "#define DISLMDB_VERSION_${_part} ([0-9]+)" _unused "${DISLMDB_HEADER_TEXT}")
+    # Capture first: a later MATCHES in if() would overwrite CMAKE_MATCH_1.
+    set(_value "${CMAKE_MATCH_1}")
+    if(NOT _value MATCHES "^[0-9]+$")
+        message(FATAL_ERROR "cannot parse DISLMDB_VERSION_${_part} from include/dislmdb.h")
+    endif()
+    set(DISLMDB_VERSION_${_part} "${_value}")
+endforeach()
+project(DisLMDB
+    VERSION ${DISLMDB_VERSION_MAJOR}.${DISLMDB_VERSION_MINOR}.${DISLMDB_VERSION_PATCH}
+    LANGUAGES C)
+
+# While the ABI is 0.x the minor version is part of the soname (any 0.N bump
+# may break the ABI); from 1.0 on only the major version is.
+if(DISLMDB_VERSION_MAJOR EQUAL 0)
+    set(DISLMDB_SOVERSION "0.${DISLMDB_VERSION_MINOR}")
+else()
+    set(DISLMDB_SOVERSION "${DISLMDB_VERSION_MAJOR}")
+endif()
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(_dislmdb_top_level ON)
+else()
+    set(_dislmdb_top_level OFF)
+endif()
+option(DISLMDB_BUILD_EXAMPLES "Build the example programs" ${_dislmdb_top_level})
+option(DISLMDB_BUILD_TESTS "Build and register the test suites" ${_dislmdb_top_level})
+option(DISLMDB_RUN_TESTS_ON_BUILD
+    "Run the whole suite as part of the default build (developer convenience)" OFF)
+
+# Optimized by default when this is the top-level project and the user (or an
+# IDE/multi-config generator) did not choose a build type.
+if(_dislmdb_top_level AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+# Static dependencies (Mbed TLS, the bundled LMDB) are linked into the shared
+# library, so everything must be position independent.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -54,13 +96,40 @@ find_package(Threads REQUIRED)
 
 # Portable mTLS 1.3 — vendored Mbed TLS (identical on every host)
 set(MBEDTLS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls)
-if(NOT EXISTS ${MBEDTLS_DIR}/library/CMakeLists.txt AND NOT EXISTS ${MBEDTLS_DIR}/library/Makefile)
+if(NOT EXISTS ${MBEDTLS_DIR}/library/Makefile)
     message(FATAL_ERROR "Vendored Mbed TLS missing at ${MBEDTLS_DIR}")
 endif()
-set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
-set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
-set(DISABLE_PACKAGE_CONFIG_AND_INSTALL ON CACHE BOOL "" FORCE)
-add_subdirectory(${MBEDTLS_DIR} ${CMAKE_BINARY_DIR}/mbedtls EXCLUDE_FROM_ALL)
+# The vendored tree ships its generated sources but not Mbed TLS's `framework`
+# submodule, so its own CMake build cannot run. Compile the same source set the
+# Makefile build uses (library/*.c + the Everest and p256-m third-party code)
+# into one position-independent static archive, out of tree.
+file(GLOB DISLMDB_MBEDTLS_SRCS CONFIGURE_DEPENDS ${MBEDTLS_DIR}/library/*.c)
+list(APPEND DISLMDB_MBEDTLS_SRCS
+    ${MBEDTLS_DIR}/3rdparty/everest/library/everest.c
+    ${MBEDTLS_DIR}/3rdparty/everest/library/x25519.c
+    ${MBEDTLS_DIR}/3rdparty/everest/library/Hacl_Curve25519_joined.c
+    ${MBEDTLS_DIR}/3rdparty/p256-m/p256-m_driver_entrypoints.c
+    ${MBEDTLS_DIR}/3rdparty/p256-m/p256-m/p256-m.c)
+add_library(dislmdb_mbedtls STATIC ${DISLMDB_MBEDTLS_SRCS})
+set_target_properties(dislmdb_mbedtls PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_STANDARD 99
+    C_EXTENSIONS ON)
+target_include_directories(dislmdb_mbedtls
+    PUBLIC  ${MBEDTLS_DIR}/include
+    PRIVATE ${MBEDTLS_DIR}/library
+            ${MBEDTLS_DIR}/3rdparty/everest/include
+            ${MBEDTLS_DIR}/3rdparty/everest/include/everest
+            ${MBEDTLS_DIR}/3rdparty/everest/include/everest/kremlib
+            ${MBEDTLS_DIR}/3rdparty/p256-m
+            ${MBEDTLS_DIR}/3rdparty/p256-m/p256-m)
+target_compile_definitions(dislmdb_mbedtls PRIVATE _FILE_OFFSET_BITS=64)
+# Third-party code: do not let our warning policy apply to it.
+target_compile_options(dislmdb_mbedtls PRIVATE -w)
+# Keep the historical target names so the rest of this file is unchanged.
+add_library(mbedtls ALIAS dislmdb_mbedtls)
+add_library(mbedx509 ALIAS dislmdb_mbedtls)
+add_library(mbedcrypto ALIAS dislmdb_mbedtls)
 
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -131,9 +200,19 @@ endif()
 
 set_target_properties(dislmdb PROPERTIES
     VERSION ${PROJECT_VERSION}
-    SOVERSION ${PROJECT_VERSION_MAJOR}
+    SOVERSION ${DISLMDB_SOVERSION}
     PUBLIC_HEADER "include/dislmdb.h;include/dislmdb_consensus.h;include/dislmdb_network.h;include/dislmdb_errors.h;include/dislmdb_crypto.h;include/dislmdb_quic.h;include/dislmdb_iouring.h"
 )
+add_library(DisLMDB::dislmdb ALIAS dislmdb)
+
+# Consumers get <dislmdb.h> and <lmdb.h> (dislmdb.h includes lmdb.h) from the
+# same directory in both the build tree and the install tree.
+include(GNUInstallDirs)
+set(DISLMDB_INSTALL_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}/dislmdb")
+target_include_directories(dislmdb INTERFACE
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>"
+    "$<INSTALL_INTERFACE:${DISLMDB_INSTALL_INCLUDEDIR}>")
 
 find_package(ZLIB REQUIRED)
 target_link_libraries(dislmdb
@@ -144,13 +223,59 @@ target_link_libraries(dislmdb
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(dislmdb PRIVATE uuid)
+    # Same as the Makefile: expose POSIX/glibc declarations regardless of the
+    # -std= spelling CMake picks (-std=c2x vs gnu2x).
+    target_compile_definitions(dislmdb PRIVATE _GNU_SOURCE)
 endif()
 
-install(TARGETS dislmdb
-    LIBRARY DESTINATION lib
-    PUBLIC_HEADER DESTINATION include
-)
+include(CMakePackageConfigHelpers)
 
+install(TARGETS dislmdb
+    EXPORT DisLMDBTargets
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    PUBLIC_HEADER DESTINATION ${DISLMDB_INSTALL_INCLUDEDIR}
+)
+install(FILES src/lmdb.h DESTINATION ${DISLMDB_INSTALL_INCLUDEDIR})
+install(FILES bindings/ABI.kdl LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/dislmdb)
+
+set(DISLMDB_CMAKE_INSTALL_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/DisLMDB)
+install(EXPORT DisLMDBTargets
+    NAMESPACE DisLMDB::
+    FILE DisLMDBTargets.cmake
+    DESTINATION ${DISLMDB_CMAKE_INSTALL_DIR})
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/DisLMDBConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMinorVersion)
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/DisLMDBConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/DisLMDBConfig.cmake
+    INSTALL_DESTINATION ${DISLMDB_CMAKE_INSTALL_DIR})
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/DisLMDBConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/DisLMDBConfigVersion.cmake
+    DESTINATION ${DISLMDB_CMAKE_INSTALL_DIR})
+
+# pkg-config (same template the Makefile `pc` target uses)
+set(PREFIX "${CMAKE_INSTALL_PREFIX}")
+set(VERSION "${PROJECT_VERSION}")
+file(RELATIVE_PATH LIBDIR_REL "${CMAKE_INSTALL_PREFIX}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+if(LIBDIR_REL STREQUAL "")
+    set(LIBDIR_REL "lib")
+endif()
+if(APPLE)
+    set(LIBS_PRIVATE "-lpthread -lz -framework Security")
+else()
+    set(LIBS_PRIVATE "-lpthread -lz -luuid -lcrypto")
+endif()
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/dislmdb.pc.in
+    ${CMAKE_CURRENT_BINARY_DIR}/dislmdb.pc @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/dislmdb.pc
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+
+if(DISLMDB_BUILD_EXAMPLES)
 add_executable(basic_example examples/basic_example.c)
 target_link_libraries(basic_example dislmdb)
 
@@ -159,7 +284,9 @@ target_link_libraries(distributed_example dislmdb)
 
 add_executable(bytecode_example examples/bytecode_example.c)
 target_link_libraries(bytecode_example dislmdb)
+endif()
 
+if(DISLMDB_BUILD_TESTS)
 enable_testing()
 
 add_executable(dislmdb_test tests/dislmdb_test.c)
@@ -368,7 +495,10 @@ add_custom_target(check
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     COMMENT "Running DisLMDB unit, integration, and e2e suites"
 )
-add_custom_target(build_and_test ALL DEPENDS check)
+if(DISLMDB_RUN_TESTS_ON_BUILD)
+    add_custom_target(build_and_test ALL DEPENDS check)
+endif()
+endif() # DISLMDB_BUILD_TESTS
 
 find_package(Doxygen)
 if(DOXYGEN_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile.in)

@@ -21,7 +21,8 @@ classifiers = [
 packages = ["dislmdb"]
 
 [tool.setuptools.package-data]
-dislmdb = ["py.typed"]
+# _lib/ is populated by `make stage-bindings` (the platform's libdislmdb).
+dislmdb = ["py.typed", "_lib/*"]
 
 [tool.mypy]
 strict = true

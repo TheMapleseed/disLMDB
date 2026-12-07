@@ -26,7 +26,12 @@
 #include "consensus/raft_adapter.h"
 #include "../Enhanced-PBFT-mechanism/epdft.h"
 
-#define DISLMDB_VERSION_STRING "DisLMDB 0.1.0"
+/* Derived from include/dislmdb.h so the version has one source of truth. */
+#define DISLMDB_STR_(x) #x
+#define DISLMDB_STR(x) DISLMDB_STR_(x)
+#define DISLMDB_VERSION_STRING                                               \
+    "DisLMDB " DISLMDB_STR(DISLMDB_VERSION_MAJOR) "."                        \
+    DISLMDB_STR(DISLMDB_VERSION_MINOR) "." DISLMDB_STR(DISLMDB_VERSION_PATCH)
 #define DISLMDB_DEFAULT_OPLOG_SIZE 1000
 #define BYTECODE_DBI_NAME "__dislmdb_bytecode__"
 

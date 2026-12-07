@@ -4,7 +4,11 @@
 # `make` / `make all` builds libraries, examples, and runs the full test suite.
 
 CC       ?= clang
-STD      ?= -std=c23
+# C23 spelling: GCC < 14 only knows -std=c2x (same language level for our use).
+# Override with `make STD=-std=...` if needed.
+ifeq ($(origin STD),undefined)
+STD      := $(shell printf 'int main(void){return 0;}\n' | $(CC) -std=c23 -x c -fsyntax-only - >/dev/null 2>&1 && echo -std=c23 || echo -std=c2x)
+endif
 CFLAGS   ?= -O2 -Wall -Wextra -Wpedantic $(STD) -fPIC
 # Auto header deps (-MMD/-MP) so DISLMDB_env / API layout edits rebuild .o files
 DEPFLAGS ?= -MMD -MP
@@ -14,24 +18,52 @@ LDFLAGS  ?=
 LIBS     ?= -lpthread -lz
 
 MBEDTLS_DIR := third_party/mbedtls
+# The static Mbed TLS archives are linked into libdislmdb.so, so they MUST be
+# position independent: Mbed TLS's own default (-O2, no -fPIC) yields wrong
+# code at runtime on Linux (X25519 mismatch under GCC's default -fPIE).
+MBEDTLS_CFLAGS ?= -O2 -fPIC
 MBEDTLS_LIBDIR := $(MBEDTLS_DIR)/library
 MBEDTLS_LIBS := \
   $(MBEDTLS_LIBDIR)/libmbedtls.a \
   $(MBEDTLS_LIBDIR)/libmbedx509.a \
   $(MBEDTLS_LIBDIR)/libmbedcrypto.a
 
+# Single version source of truth: include/dislmdb.h (DISLMDB_VERSION_*).
+V_MAJOR := $(shell sed -n 's/^\#define DISLMDB_VERSION_MAJOR \([0-9][0-9]*\).*/\1/p' include/dislmdb.h)
+V_MINOR := $(shell sed -n 's/^\#define DISLMDB_VERSION_MINOR \([0-9][0-9]*\).*/\1/p' include/dislmdb.h)
+V_PATCH := $(shell sed -n 's/^\#define DISLMDB_VERSION_PATCH \([0-9][0-9]*\).*/\1/p' include/dislmdb.h)
+ifeq ($(strip $(V_MAJOR)$(V_MINOR)$(V_PATCH)),)
+  $(error cannot parse DISLMDB_VERSION_* from include/dislmdb.h)
+endif
+VERSION := $(V_MAJOR).$(V_MINOR).$(V_PATCH)
+# While the ABI is 0.x the minor version is part of the soname (any 0.N bump
+# may break the ABI); from 1.0 on only the major version is.
+ifeq ($(V_MAJOR),0)
+  SOVER := 0.$(V_MINOR)
+else
+  SOVER := $(V_MAJOR)
+endif
+
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
   LIBS += -framework Security
   RPATH := -Wl,-rpath,@loader_path/../lib
   SHARED_EXT := dylib
-  SHARED_FLAGS := -shared -install_name @rpath/libdislmdb.dylib
+  # headerpad: `make install` rewrites the install name to the final path.
+  SHARED_FLAGS := -shared -install_name @rpath/libdislmdb.dylib \
+                  -Wl,-headerpad_max_install_names
+  SOLINK :=
 else
   LIBS += -luuid -lcrypto
-  CPPFLAGS := $(filter-out -DDISLMDB_USE_COMMONCRYPTO,$(CPPFLAGS)) -DDISLMDB_USE_OPENSSL
+  # _GNU_SOURCE: strict -std=c2x hides POSIX/glibc declarations (strnlen,
+  # strtok_r, clock_gettime, getaddrinfo, nanosleep, syscall, ...).
+  CPPFLAGS := $(filter-out -DDISLMDB_USE_COMMONCRYPTO,$(CPPFLAGS)) -DDISLMDB_USE_OPENSSL \
+              -D_GNU_SOURCE
   RPATH := -Wl,-rpath,'$$ORIGIN/../lib'
   SHARED_EXT := so
-  SHARED_FLAGS := -shared -Wl,-soname,libdislmdb.so
+  SHARED_FLAGS := -shared -Wl,-soname,libdislmdb.so.$(SOVER)
+  # Dev tree resolves the soname through a symlink beside the library.
+  SOLINK = ln -sf libdislmdb.so $(LIBDIR)/libdislmdb.so.$(SOVER)
 endif
 
 BUILD    := build
@@ -136,7 +168,8 @@ E2E_RUNNER := $(BINDIR)/e2e_runner
 
 .PHONY: all dirs lib mbedtls examples test-bins check check-sandbox check-integration \
         check-orb check-stress orb-bins unit unit-sandbox rig integration e2e test \
-        clean smoke-example pc rust-bindings go-bindings py-bindings ts-bindings
+        clean smoke-example pc rust-bindings go-bindings py-bindings ts-bindings \
+        install uninstall check-install stage-bindings
 
 # Default: build + sandbox-safe suite (works under Cursor agent sandbox)
 all: lib examples test-bins check-sandbox
@@ -154,7 +187,8 @@ $(MBEDTLS_LIBS):
 	@test -d $(MBEDTLS_DIR)/library || { \
 	  echo "error: missing $(MBEDTLS_DIR) — vendor Mbed TLS 3.6+ under third_party/mbedtls"; \
 	  exit 1; }
-	$(MAKE) -C $(MBEDTLS_LIBDIR) libmbedtls.a libmbedx509.a libmbedcrypto.a
+	$(MAKE) -C $(MBEDTLS_LIBDIR) CFLAGS="$(MBEDTLS_CFLAGS)" \
+	  libmbedtls.a libmbedx509.a libmbedcrypto.a
 
 $(OBJDIR)/src/mdb.o $(OBJDIR)/src/midl.o: CPPFLAGS += -w
 
@@ -173,6 +207,7 @@ $(LIBDIR)/liblmdb.a: $(LMDB_OBJS) | dirs
 $(LIBDIR)/libdislmdb.$(SHARED_EXT): $(DISLMDB_OBJS) $(LIBDIR)/liblmdb.a $(MBEDTLS_LIBS) | dirs
 	$(CC) $(SHARED_FLAGS) -o $@ $(DISLMDB_OBJS) -L$(LIBDIR) -llmdb \
 	  $(MBEDTLS_LIBS) $(LIBS) $(LDFLAGS)
+	@$(SOLINK)
 
 lib: $(LIBDIR)/libdislmdb.$(SHARED_EXT)
 
@@ -543,12 +578,64 @@ check: check-sandbox unit check-integration
 
 test: check-sandbox
 
+# --- Install / packaging -----------------------------------------------------
+#   make install PREFIX=/usr/local            (DESTDIR honoured for staging)
+#   headers  -> $(PREFIX)/include/dislmdb/    (dislmdb.h + lmdb.h together)
+#   library  -> $(PREFIX)/$(INSTALL_LIBDIR)/  (versioned soname on Linux)
+#   pkg-conf -> $(PREFIX)/$(INSTALL_LIBDIR)/pkgconfig/dislmdb.pc
+#   tool     -> $(PREFIX)/bin/dislmdb_admin
+PREFIX         ?= /usr/local
+DESTDIR        ?=
+INSTALL_LIBDIR ?= lib
+INSTALL_BINDIR ?= bin
+D_LIB   = $(DESTDIR)$(PREFIX)/$(INSTALL_LIBDIR)
+D_INC   = $(DESTDIR)$(PREFIX)/include/dislmdb
+D_BIN   = $(DESTDIR)$(PREFIX)/$(INSTALL_BINDIR)
+D_SHARE = $(DESTDIR)$(PREFIX)/share/dislmdb
+STAGE  := $(abspath $(BUILD)/stage)
+
 # pkg-config fragment for C ABI consumers (bindings/ABI.kdl)
-PREFIX ?= /usr/local
 pc: | dirs
-	@sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@VERSION@|0.1.0|g' dislmdb.pc.in \
-	  > $(BUILD)/dislmdb.pc
+	@sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@LIBDIR_REL@|$(INSTALL_LIBDIR)|g' \
+	     -e 's|@VERSION@|$(VERSION)|g' -e 's|@LIBS_PRIVATE@|$(LIBS)|g' \
+	     dislmdb.pc.in > $(BUILD)/dislmdb.pc
 	@echo "Wrote $(BUILD)/dislmdb.pc (PKG_CONFIG_PATH=$(abspath $(BUILD)))"
+
+install: lib tools pc
+	install -d $(D_LIB)/pkgconfig $(D_INC) $(D_BIN) $(D_SHARE)
+	install -m 0644 include/*.h src/lmdb.h $(D_INC)/
+	install -m 0644 $(BUILD)/dislmdb.pc $(D_LIB)/pkgconfig/dislmdb.pc
+	install -m 0755 $(BINDIR)/dislmdb_admin $(D_BIN)/dislmdb_admin
+	install -m 0644 bindings/ABI.kdl LICENSE $(D_SHARE)/
+ifeq ($(UNAME_S),Darwin)
+	install -m 0755 $(LIBDIR)/libdislmdb.dylib $(D_LIB)/libdislmdb.dylib
+	install_name_tool -id $(PREFIX)/$(INSTALL_LIBDIR)/libdislmdb.dylib \
+	  $(D_LIB)/libdislmdb.dylib
+	codesign --force --sign - $(D_LIB)/libdislmdb.dylib
+else
+	install -m 0755 $(LIBDIR)/libdislmdb.so $(D_LIB)/libdislmdb.so.$(VERSION)
+	ln -sf libdislmdb.so.$(VERSION) $(D_LIB)/libdislmdb.so.$(SOVER)
+	ln -sf libdislmdb.so.$(SOVER) $(D_LIB)/libdislmdb.so
+endif
+	@echo "Installed DisLMDB $(VERSION) under $(DESTDIR)$(PREFIX)"
+	@echo "  pkg-config: PKG_CONFIG_PATH=$(PREFIX)/$(INSTALL_LIBDIR)/pkgconfig pkg-config --cflags --libs dislmdb"
+
+uninstall:
+	rm -f $(D_LIB)/libdislmdb.* $(D_LIB)/pkgconfig/dislmdb.pc $(D_BIN)/dislmdb_admin
+	rm -rf $(D_INC) $(D_SHARE)
+
+# Install into build/stage and compile + run a pkg-config consumer against it
+check-install: lib tools
+	rm -rf $(STAGE)
+	$(MAKE) install PREFIX=$(STAGE)
+	CC="$(CC)" tests/install/check_consumer.sh $(STAGE)
+
+# Copy libdislmdb into the Python/TypeScript packages so they can be packaged
+# with the native library (their loaders search ./_lib before build/lib).
+stage-bindings: lib
+	install -d bindings/python/dislmdb/_lib bindings/ts/_lib
+	install -m 0755 $(LIBDIR)/libdislmdb.$(SHARED_EXT) bindings/python/dislmdb/_lib/
+	install -m 0755 $(LIBDIR)/libdislmdb.$(SHARED_EXT) bindings/ts/_lib/
 
 # High-level Rust binding (edition 2024); requires `make lib` first
 rust-bindings: lib

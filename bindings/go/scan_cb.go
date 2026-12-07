@@ -6,38 +6,17 @@ package dislmdb
 import "C"
 
 import (
-	"sync"
+	"runtime/cgo"
 	"unsafe"
 )
 
-var (
-	scanMu   sync.Mutex
-	scanNext uintptr = 1
-	scanTabs          = map[uintptr]*[]IndexEntry{}
-)
-
-func registerScan(out *[]IndexEntry) uintptr {
-	scanMu.Lock()
-	defer scanMu.Unlock()
-	h := scanNext
-	scanNext++
-	scanTabs[h] = out
-	return h
-}
-
-func unregisterScan(h uintptr) {
-	scanMu.Lock()
-	defer scanMu.Unlock()
-	delete(scanTabs, h)
-}
-
+// dislmdb_go_scan_cb is invoked by C for every index-scan row. `user` is the
+// cgo.Handle created in IndexScan (an opaque token, not a Go pointer).
+//
 //export dislmdb_go_scan_cb
 func dislmdb_go_scan_cb(sk, pk, pv *C.MDB_val, user unsafe.Pointer) C.int {
-	h := uintptr(user)
-	scanMu.Lock()
-	out := scanTabs[h]
-	scanMu.Unlock()
-	if out == nil {
+	out, ok := cgo.Handle(uintptr(user)).Value().(*[]IndexEntry)
+	if !ok || out == nil {
 		return 1
 	}
 	*out = append(*out, IndexEntry{

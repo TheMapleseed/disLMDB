@@ -1,0 +1,107 @@
+# CI for DisLMDB. GitHub Actions only accepts YAML, so this is the one place
+# the repo cannot use KDL. Actions are pinned to commit SHAs (the tag is in the
+# trailing comment); the token is read-only; no secrets are used.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: C library, install, CMake, bindings (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config cmake \
+            uuid-dev libssl-dev zlib1g-dev
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: bindings/go/go.mod
+          cache: false
+
+      # The *-bindings make targets soft-skip a missing toolchain; on CI that
+      # would be a silent pass, so assert the toolchains exist first.
+      - name: Assert binding toolchains
+        run: |
+          go version
+          python3 --version
+          cargo --version
+          cmake --version | head -1
+
+      - name: Build library
+        run: make lib
+
+      - name: Sandbox-safe test suite
+        run: make check-sandbox
+
+      - name: Install tree + pkg-config consumer
+        run: make check-install
+
+      - name: CMake build, install, find_package consumer
+        run: |
+          cmake -S . -B build/cmake -DDISLMDB_BUILD_EXAMPLES=OFF \
+            -DDISLMDB_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$PWD/build/cmake-prefix"
+          cmake --build build/cmake --parallel
+          cmake --install build/cmake
+          tests/install/check_cmake_consumer.sh "$PWD/build/cmake-prefix"
+
+      - name: Python binding
+        run: make py-bindings
+
+      - name: Go binding
+        run: make go-bindings
+
+      - name: Rust binding
+        run: make rust-bindings
+
+  typescript:
+    name: TypeScript binding
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential uuid-dev libssl-dev zlib1g-dev
+
+      # node:ffi needs Node >= 26.1 (experimental).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      - name: Assert node:ffi is available
+        run: |
+          node --version
+          node -e 'import("node:ffi").catch((e) => { console.error(e); process.exit(1); })'
+
+      - name: Build library
+        run: make lib
+
+      - name: TypeScript binding
+        run: make ts-bindings

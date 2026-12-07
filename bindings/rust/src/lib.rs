@@ -1,7 +1,8 @@
 //! Safe Rust bindings over the DisLMDB C ABI (`bindings/ABI.kdl`).
 //!
-//! Build `libdislmdb` first (`make lib`), then `cargo test -p dislmdb` from
-//! this crate directory (links `../../build/lib`).
+//! `libdislmdb` is located by `build.rs`: set `DISLMDB_LIB_DIR` to an installed
+//! library directory (`make install`), or build in-tree with `make lib`
+//! (links `../../build/lib`; built automatically from a source checkout).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -9,10 +10,6 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
 use std::ptr;
-
-mod offsets {
-    include!(concat!(env!("OUT_DIR"), "/offsets.rs"));
-}
 
 mod ffi {
     use super::*;
@@ -39,9 +36,15 @@ mod ffi {
         pub fn dislmdb_version(major: *mut c_int, minor: *mut c_int, patch: *mut c_int)
             -> *const c_char;
         pub fn dislmdb_strerror(err: c_int) -> *const c_char;
-        pub fn dislmdb_env_config_init(config: *mut c_void) -> c_int;
         pub fn dislmdb_env_create(env: *mut *mut DislmdbEnv) -> c_int;
-        pub fn dislmdb_env_open(env: *mut DislmdbEnv, config: *const c_void) -> c_int;
+        /// Layout-independent SOLO open (port 0, file mode 0600).
+        pub fn dislmdb_env_open_solo(
+            env: *mut DislmdbEnv,
+            path: *const c_char,
+            maxdbs: u32,
+            mapsize: usize,
+            enable_acl: bool,
+        ) -> c_int;
         pub fn dislmdb_env_close(env: *mut DislmdbEnv);
         pub fn dislmdb_txn_begin(
             env: *mut DislmdbEnv,
@@ -273,14 +276,13 @@ pub fn version() -> (String, i32, i32, i32) {
 pub struct OpenOptions {
     /// When true, enables ACL / RBAC enforcement (`DISLMDB_env_config.enable_acl`).
     pub enable_acl: bool,
-    /// Named DBI budget (0 = leave C default after init).
+    /// Named DBI budget (0 = library default of 16).
     pub maxdbs: u32,
 }
 
 /// Open environment (**solo** consensus + ephemeral `local_port=0` by default).
 pub struct Env {
     raw: *mut ffi::DislmdbEnv,
-    _path: CString,
 }
 
 // Safety: DisLMDB env is used from one thread in these bindings.
@@ -296,38 +298,16 @@ impl Env {
         let mut raw: *mut ffi::DislmdbEnv = ptr::null_mut();
         check(unsafe { ffi::dislmdb_env_create(&mut raw) })?;
 
-        let mut cfg = vec![0u8; offsets::ENV_CONFIG_SIZE];
-        check(unsafe { ffi::dislmdb_env_config_init(cfg.as_mut_ptr() as *mut c_void) })?;
-
-        // Patch path (offset 0), force SOLO + port 0, optional maxdbs / enable_acl.
-        // C config_init defaults to PBFT:9876; bindings open is single-process.
-        unsafe {
-            let base = cfg.as_mut_ptr();
-            let path_slot = base as *mut *const c_char;
-            *path_slot = path_c.as_ptr();
-            let mech = base.add(offsets::OFFSETOF_CONSENSUS_MECH) as *mut u32;
-            *mech = offsets::CONSENSUS_SOLO;
-            let port = base.add(offsets::OFFSETOF_LOCAL_PORT) as *mut u16;
-            *port = 0;
-            if opts.maxdbs != 0 {
-                let slot = base.add(offsets::OFFSETOF_MAXDBS) as *mut c_uint;
-                *slot = opts.maxdbs;
-            }
-            if opts.enable_acl {
-                let slot = base.add(offsets::OFFSETOF_ENABLE_ACL) as *mut u8;
-                *slot = 1;
-            }
-        }
-
-        let rc = unsafe { ffi::dislmdb_env_open(raw, cfg.as_ptr() as *const c_void) };
+        // SOLO consensus + ephemeral port + file mode 0600, independent of the
+        // C `DISLMDB_env_config` layout. maxdbs 0 selects the library default.
+        let rc = unsafe {
+            ffi::dislmdb_env_open_solo(raw, path_c.as_ptr(), opts.maxdbs, 0, opts.enable_acl)
+        };
         if rc != 0 {
             unsafe { ffi::dislmdb_env_close(raw) };
             return Err(Error(rc));
         }
-        Ok(Self {
-            raw,
-            _path: path_c,
-        })
+        Ok(Self { raw })
     }
 
     pub fn set_principal(&self, name: &str) -> Result<()> {

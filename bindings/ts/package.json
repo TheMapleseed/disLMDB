@@ -13,7 +13,7 @@
       "default": "./dist/src/index.js"
     }
   },
-  "files": ["dist/src", "README.md"],
+  "files": ["dist/src", "_lib", "README.md"],
   "engines": { "node": ">=26.1.0" },
   "scripts": {
     "build": "tsc -p tsconfig.json",

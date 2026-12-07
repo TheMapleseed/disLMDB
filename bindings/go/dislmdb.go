@@ -1,12 +1,22 @@
 // Package dislmdb is a thin cgo binding over the DisLMDB C ABI (bindings/ABI.kdl).
 //
-// Build libdislmdb first (`make lib`), then:
+// In a repository checkout, build libdislmdb first (`make lib`), then:
 //
 //	make go-bindings
 //
 // or:
 //
 //	CGO_ENABLED=1 go test
+//
+// As a dependency of another module, install libdislmdb once
+// (`make install PREFIX=/usr/local`) and point cgo at the install prefix:
+//
+//	go get github.com/TheMapleseed/disLMDB/bindings/go
+//	CGO_CFLAGS="-I$PREFIX/include/dislmdb" \
+//	CGO_LDFLAGS="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib" go build ./...
+//
+// The repo-relative paths below do not exist inside the module cache and are
+// ignored there; the CGO_* variables supply the real locations.
 package dislmdb
 
 /*
@@ -16,6 +26,7 @@ package dislmdb
 #cgo linux LDFLAGS: -lcrypto -luuid -Wl,-rpath,${SRCDIR}/../../build/lib
 
 #include "dislmdb.h"
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,11 +39,13 @@ static int scan_trampoline(const MDB_val *sk, const MDB_val *pk,
     return dislmdb_go_scan_cb(sk, pk, pv, user);
 }
 
+// `handle` is a runtime/cgo.Handle value, carried through C as an opaque
+// pointer-sized token (never dereferenced).
 static int call_index_scan(DISLMDB_txn *txn, MDB_dbi primary, MDB_dbi index,
-                           const MDB_val *prefix, size_t limit, void *user)
+                           const MDB_val *prefix, size_t limit, uintptr_t handle)
 {
     return dislmdb_index_scan(txn, primary, index, NULL, prefix, limit,
-                              scan_trampoline, user);
+                              scan_trampoline, (void *)handle);
 }
 */
 import "C"
@@ -40,6 +53,8 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"runtime"
+	"runtime/cgo"
 	"unsafe"
 )
 
@@ -69,8 +84,7 @@ type OpenOptions struct {
 
 // Env wraps DISLMDB_env.
 type Env struct {
-	raw  *C.DISLMDB_env
-	path *C.char
+	raw *C.DISLMDB_env
 }
 
 // Open opens a SOLO environment at path (ephemeral local_port=0).
@@ -79,36 +93,23 @@ func Open(path string) (*Env, error) {
 }
 
 // OpenWith opens with optional ACL / maxdbs overrides.
-// Always forces DISLMDB_CONSENSUS_SOLO and local_port=0 so concurrent tests
-// do not collide on the C default (PBFT + :9876).
+// Uses dislmdb_env_open_solo: SOLO consensus, ephemeral local_port=0, mode
+// 0600, so concurrent opens do not collide on the C default (PBFT + :9876) and
+// the binding does not depend on the C config struct layout.
 func OpenWith(path string, opts OpenOptions) (*Env, error) {
 	var raw *C.DISLMDB_env
 	if rc := C.dislmdb_env_create(&raw); rc != 0 {
 		return nil, errRC(rc)
 	}
-	var cfg C.DISLMDB_env_config
-	if rc := C.dislmdb_env_config_init(&cfg); rc != 0 {
-		C.dislmdb_env_close(raw)
-		return nil, errRC(rc)
-	}
 	cpath := C.CString(path)
-	cfg.path = cpath
-	if opts.MaxDBs != 0 {
-		cfg.maxdbs = C.uint(opts.MaxDBs)
-	} else {
-		cfg.maxdbs = 16
-	}
-	cfg.consensus.mechanism = C.DISLMDB_CONSENSUS_SOLO
-	cfg.network.local_port = 0
-	if opts.EnableACL {
-		cfg.enable_acl = true
-	}
-	if rc := C.dislmdb_env_open(raw, &cfg); rc != 0 {
-		C.free(unsafe.Pointer(cpath))
+	defer C.free(unsafe.Pointer(cpath))
+	// maxdbs 0 selects the library default (16); mapsize 0 selects its default.
+	if rc := C.dislmdb_env_open_solo(raw, cpath, C.uint(opts.MaxDBs), 0,
+		C.bool(opts.EnableACL)); rc != 0 {
 		C.dislmdb_env_close(raw)
 		return nil, errRC(rc)
 	}
-	return &Env{raw: raw, path: cpath}, nil
+	return &Env{raw: raw}, nil
 }
 
 // Close releases the environment.
@@ -118,10 +119,6 @@ func (e *Env) Close() {
 	}
 	C.dislmdb_env_close(e.raw)
 	e.raw = nil
-	if e.path != nil {
-		C.free(unsafe.Pointer(e.path))
-		e.path = nil
-	}
 }
 
 // SetPrincipal sets the current ACL principal.
@@ -208,10 +205,15 @@ func (e *Env) ACLEffective(principal string) (uint, error) {
 	return uint(perms), nil
 }
 
-func mdbVal(b []byte) C.MDB_val {
+// mdbVal describes b to C without copying. The cgo rules forbid passing C a
+// Go pointer to memory that itself holds an unpinned Go pointer, so the
+// backing array is pinned in p; the caller must `defer p.Unpin()` and keep b
+// alive until the C call returns.
+func mdbVal(p *runtime.Pinner, b []byte) C.MDB_val {
 	var v C.MDB_val
 	v.mv_size = C.size_t(len(b))
 	if len(b) > 0 {
+		p.Pin(&b[0])
 		v.mv_data = unsafe.Pointer(&b[0])
 	}
 	return v
@@ -226,17 +228,21 @@ func copyMDB(v *C.MDB_val) []byte {
 
 // Put writes key/value into named DBI.
 func (e *Env) Put(db string, key, val []byte) error {
+	var pin runtime.Pinner
+	defer pin.Unpin()
 	return e.withWrite(db, func(txn *C.DISLMDB_txn, dbi C.MDB_dbi) error {
-		k := mdbVal(key)
-		v := mdbVal(val)
+		k := mdbVal(&pin, key)
+		v := mdbVal(&pin, val)
 		return errRC(C.dislmdb_put(txn, dbi, &k, &v, 0))
 	})
 }
 
 // Del deletes a key from named DBI.
 func (e *Env) Del(db string, key []byte) error {
+	var pin runtime.Pinner
+	defer pin.Unpin()
 	return e.withWrite(db, func(txn *C.DISLMDB_txn, dbi C.MDB_dbi) error {
-		k := mdbVal(key)
+		k := mdbVal(&pin, key)
 		return errRC(C.dislmdb_del(txn, dbi, &k, nil))
 	})
 }
@@ -257,7 +263,9 @@ func (e *Env) Get(db string, key []byte) ([]byte, error) {
 		}
 		return nil, errRC(rc)
 	}
-	k := mdbVal(key)
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	k := mdbVal(&pin, key)
 	var v C.MDB_val
 	// dislmdb_get enforces the key-scoped READ ACL (raw mdb_get would bypass it).
 	rc := C.dislmdb_get(txn, dbi, &k, &v)
@@ -272,27 +280,33 @@ func (e *Env) Get(db string, key []byte) ([]byte, error) {
 
 // IndexPut writes primary + secondary index in one txn.
 func (e *Env) IndexPut(primaryDB, indexDB string, pkey, pval, skey []byte) error {
+	var pin runtime.Pinner
+	defer pin.Unpin()
 	return e.withIndexWrite(primaryDB, indexDB, func(txn *C.DISLMDB_txn, primary, index C.MDB_dbi) error {
-		pk := mdbVal(pkey)
-		pv := mdbVal(pval)
-		sk := mdbVal(skey)
+		pk := mdbVal(&pin, pkey)
+		pv := mdbVal(&pin, pval)
+		sk := mdbVal(&pin, skey)
 		return errRC(C.dislmdb_index_put(txn, primary, index, &pk, &pv, &sk, 0))
 	})
 }
 
 // IndexDel removes primary row + index entry.
 func (e *Env) IndexDel(primaryDB, indexDB string, pkey, skey []byte) error {
+	var pin runtime.Pinner
+	defer pin.Unpin()
 	return e.withIndexWrite(primaryDB, indexDB, func(txn *C.DISLMDB_txn, primary, index C.MDB_dbi) error {
-		pk := mdbVal(pkey)
-		sk := mdbVal(skey)
+		pk := mdbVal(&pin, pkey)
+		sk := mdbVal(&pin, skey)
 		return errRC(C.dislmdb_index_del(txn, primary, index, &pk, &sk))
 	})
 }
 
 // IndexGet looks up via secondary key → (primaryKey, primaryVal).
 func (e *Env) IndexGet(primaryDB, indexDB string, skey []byte) (pkey, pval []byte, err error) {
+	var pin runtime.Pinner
+	defer pin.Unpin()
 	err = e.withIndexRead(primaryDB, indexDB, func(txn *C.DISLMDB_txn, primary, index C.MDB_dbi) error {
-		sk := mdbVal(skey)
+		sk := mdbVal(&pin, skey)
 		var pk, pv C.MDB_val
 		rc := C.dislmdb_index_get(txn, primary, index, &sk, &pk, &pv)
 		if rc == C.MDB_NOTFOUND {
@@ -318,25 +332,30 @@ type IndexEntry struct {
 // IndexScan walks the secondary index. prefix nil = no filter; limit 0 = unlimited.
 func (e *Env) IndexScan(primaryDB, indexDB string, prefix []byte, limit uint) ([]IndexEntry, error) {
 	var out []IndexEntry
+	var pin runtime.Pinner
+	defer pin.Unpin()
 	err := e.withIndexRead(primaryDB, indexDB, func(txn *C.DISLMDB_txn, primary, index C.MDB_dbi) error {
 		var pfx *C.MDB_val
 		var pfxVal C.MDB_val
 		if prefix != nil {
-			pfxVal = mdbVal(prefix)
+			pfxVal = mdbVal(&pin, prefix)
 			pfx = &pfxVal
 		}
-		handle := registerScan(&out)
-		defer unregisterScan(handle)
-		return errRC(C.call_index_scan(txn, primary, index, pfx, C.size_t(limit), unsafe.Pointer(uintptr(handle))))
+		// The callback receives an opaque cgo.Handle, never a Go pointer.
+		handle := cgo.NewHandle(&out)
+		defer handle.Delete()
+		return errRC(C.call_index_scan(txn, primary, index, pfx, C.size_t(limit), C.uintptr_t(handle)))
 	})
 	return out, err
 }
 
 // PutVersioned stores BE-u64 version + payload (LWW).
 func (e *Env) PutVersioned(db string, key, val []byte, version uint64) error {
+	var pin runtime.Pinner
+	defer pin.Unpin()
 	return e.withWrite(db, func(txn *C.DISLMDB_txn, dbi C.MDB_dbi) error {
-		k := mdbVal(key)
-		v := mdbVal(val)
+		k := mdbVal(&pin, key)
+		v := mdbVal(&pin, val)
 		return errRC(C.dislmdb_put_versioned(txn, dbi, &k, &v, 0, C.uint64_t(version)))
 	})
 }
@@ -357,27 +376,32 @@ func (e *Env) GetVersioned(db string, key []byte) (uint64, []byte, error) {
 		}
 		return 0, nil, errRC(rc)
 	}
-	k := mdbVal(key)
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	k := mdbVal(&pin, key)
 	var ver C.uint64_t
-	var cap C.size_t
-	rc := C.dislmdb_get_versioned(txn, dbi, &k, &ver, nil, &cap)
+	var size C.size_t
+	rc := C.dislmdb_get_versioned(txn, dbi, &k, &ver, nil, &size)
 	if rc == C.MDB_NOTFOUND {
 		return 0, nil, nil
 	}
 	if rc != 0 {
 		return 0, nil, errRC(rc)
 	}
-	buf := make([]byte, cap)
-	k2 := mdbVal(key)
+	buf := make([]byte, size)
 	var ptr unsafe.Pointer
 	if len(buf) > 0 {
+		pin.Pin(&buf[0])
 		ptr = unsafe.Pointer(&buf[0])
 	}
-	rc = C.dislmdb_get_versioned(txn, dbi, &k2, &ver, ptr, &cap)
+	rc = C.dislmdb_get_versioned(txn, dbi, &k, &ver, ptr, &size)
 	if rc != 0 {
 		return 0, nil, errRC(rc)
 	}
-	return uint64(ver), buf[:cap], nil
+	if uint64(size) > uint64(len(buf)) {
+		return 0, nil, errors.New("dislmdb: payload size changed during read")
+	}
+	return uint64(ver), buf[:size], nil
 }
 
 // ExportMetricsFile writes Prometheus text (live-safe).
@@ -395,20 +419,26 @@ func (e *Env) withWrite(db string, f func(*C.DISLMDB_txn, C.MDB_dbi) error) erro
 	if rc := C.dislmdb_txn_begin(e.raw, nil, 0, &txn); rc != 0 {
 		return errRC(rc)
 	}
+	// Abort on every early exit, including a panic unwinding through f:
+	// an abandoned write txn would block dislmdb_env_close forever.
+	committing := false
+	defer func() {
+		if !committing {
+			C.dislmdb_txn_abort(txn)
+		}
+	}()
 	cdb := C.CString(db)
 	defer C.free(unsafe.Pointer(cdb))
 	var dbi C.MDB_dbi
 	if rc := C.dislmdb_dbi_open(txn, cdb, C.MDB_CREATE, &dbi); rc != 0 {
-		C.dislmdb_txn_abort(txn)
 		return errRC(rc)
 	}
 	if err := f(txn, dbi); err != nil {
-		C.dislmdb_txn_abort(txn)
 		return err
 	}
-	// commit always consumes the handle; abort after failure is a safe no-op.
+	// Commit always consumes the handle (success or failure).
+	committing = true
 	if rc := C.dislmdb_txn_commit(txn); rc != 0 {
-		C.dislmdb_txn_abort(txn)
 		return errRC(rc)
 	}
 	return nil
@@ -419,25 +449,28 @@ func (e *Env) withIndexWrite(primaryDB, indexDB string, f func(*C.DISLMDB_txn, C
 	if rc := C.dislmdb_txn_begin(e.raw, nil, 0, &txn); rc != 0 {
 		return errRC(rc)
 	}
+	committing := false
+	defer func() {
+		if !committing {
+			C.dislmdb_txn_abort(txn)
+		}
+	}()
 	pname := C.CString(primaryDB)
 	iname := C.CString(indexDB)
 	defer C.free(unsafe.Pointer(pname))
 	defer C.free(unsafe.Pointer(iname))
 	var primary, index C.MDB_dbi
 	if rc := C.dislmdb_dbi_open(txn, pname, C.MDB_CREATE, &primary); rc != 0 {
-		C.dislmdb_txn_abort(txn)
 		return errRC(rc)
 	}
 	if rc := C.dislmdb_dbi_open(txn, iname, C.MDB_CREATE, &index); rc != 0 {
-		C.dislmdb_txn_abort(txn)
 		return errRC(rc)
 	}
 	if err := f(txn, primary, index); err != nil {
-		C.dislmdb_txn_abort(txn)
 		return err
 	}
+	committing = true
 	if rc := C.dislmdb_txn_commit(txn); rc != 0 {
-		C.dislmdb_txn_abort(txn)
 		return errRC(rc)
 	}
 	return nil

@@ -1,0 +1,8 @@
+@PACKAGE_INIT@
+
+# Provides the imported target DisLMDB::dislmdb (shared library; its own
+# dependencies — zlib, libcrypto/CommonCrypto, uuid, vendored Mbed TLS — are
+# resolved at library build time, so consumers need nothing extra).
+include("${CMAKE_CURRENT_LIST_DIR}/DisLMDBTargets.cmake")
+
+check_required_components(DisLMDB)
