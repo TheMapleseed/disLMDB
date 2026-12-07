@@ -233,6 +233,9 @@ int dislmdb_quic_tls_extract_x25519_share(const uint8_t *hs_msg, size_t hs_len,
         return -1;
     }
     uint8_t sid_len = p[0];
+    if ((size_t)1 + sid_len > len) {
+        return -1;
+    }
     p += 1 + sid_len;
     len -= 1 + (size_t)sid_len;
     if (msg.type == DISLMDB_QUIC_TLS_CLIENT_HELLO) {
@@ -240,12 +243,18 @@ int dislmdb_quic_tls_extract_x25519_share(const uint8_t *hs_msg, size_t hs_len,
             return -1;
         }
         uint16_t cs_len = read_u16(p);
+        if ((size_t)2 + cs_len > len) {
+            return -1;
+        }
         p += 2 + cs_len;
-        len -= 2 + cs_len;
+        len -= 2 + (size_t)cs_len;
         if (len < 1) {
             return -1;
         }
         uint8_t cm_len = p[0];
+        if ((size_t)1 + cm_len > len) {
+            return -1;
+        }
         p += 1 + cm_len;
         len -= 1 + (size_t)cm_len;
     } else if (msg.type == DISLMDB_QUIC_TLS_SERVER_HELLO) {

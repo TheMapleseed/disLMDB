@@ -79,11 +79,45 @@ typedef struct net_connection {
 #define NET_HS_WORKERS_MAX 8u
 #define NET_QUIC_SESSIONS_MAX 16u
 
+/** 1-RTT receive replay window (packets this far below the largest are dropped). */
+#define NET_QUIC_REPLAY_WINDOW 64u
+
 typedef struct net_quic_session {
     bool active;
     dislmdb_quic_conn conn;
     struct sockaddr_in peer;
+    bool have_pn_in;
+    uint64_t largest_pn_in;
+    uint64_t pn_in_seen; /* bit i: largest_pn_in - i was accepted */
 } net_quic_session;
+
+/** Record @p pn as received; false if it is a replay or too old. */
+static bool quic_session_accept_pn(net_quic_session *qs, uint64_t pn)
+{
+    if (!qs->have_pn_in) {
+        qs->have_pn_in = true;
+        qs->largest_pn_in = pn;
+        qs->pn_in_seen = 1u;
+        return true;
+    }
+    if (pn > qs->largest_pn_in) {
+        uint64_t shift = pn - qs->largest_pn_in;
+        qs->pn_in_seen = shift >= NET_QUIC_REPLAY_WINDOW ? 0u : qs->pn_in_seen << shift;
+        qs->pn_in_seen |= 1u;
+        qs->largest_pn_in = pn;
+        return true;
+    }
+    uint64_t age = qs->largest_pn_in - pn;
+    if (age >= NET_QUIC_REPLAY_WINDOW) {
+        return false;
+    }
+    uint64_t bit = UINT64_C(1) << age;
+    if ((qs->pn_in_seen & bit) != 0) {
+        return false;
+    }
+    qs->pn_in_seen |= bit;
+    return true;
+}
 
 typedef struct net_quic_pending {
     bool active;
@@ -163,6 +197,18 @@ typedef struct network_context {
     bool quic_pki_strict; /* true when PEM CA configured — chain verify required */
 } network_context;
 
+/** New keys mean a new packet number space: the receive window starts empty. */
+static void quic_session_install(net_quic_session *qs, const dislmdb_quic_conn *conn,
+                                 const struct sockaddr_in *peer)
+{
+    qs->active = true;
+    qs->conn = *conn;
+    qs->peer = *peer;
+    qs->have_pn_in = false;
+    qs->largest_pn_in = 0;
+    qs->pn_in_seen = 0;
+}
+
 static int quic_session_store(network_context *ctx, const dislmdb_quic_conn *conn,
                               const struct sockaddr_in *peer)
 {
@@ -174,23 +220,18 @@ static int quic_session_store(network_context *ctx, const dislmdb_quic_conn *con
             ctx->quic_sessions[i].conn.scid_len == conn->scid_len &&
             memcmp(ctx->quic_sessions[i].conn.scid, conn->scid, conn->scid_len) ==
                 0) {
-            ctx->quic_sessions[i].conn = *conn;
-            ctx->quic_sessions[i].peer = *peer;
+            quic_session_install(&ctx->quic_sessions[i], conn, peer);
             return 0;
         }
     }
     for (uint32_t i = 0; i < NET_QUIC_SESSIONS_MAX; i++) {
         if (!ctx->quic_sessions[i].active) {
-            ctx->quic_sessions[i].active = true;
-            ctx->quic_sessions[i].conn = *conn;
-            ctx->quic_sessions[i].peer = *peer;
+            quic_session_install(&ctx->quic_sessions[i], conn, peer);
             return 0;
         }
     }
     /* Evict slot 0 when full (substrate). */
-    ctx->quic_sessions[0].active = true;
-    ctx->quic_sessions[0].conn = *conn;
-    ctx->quic_sessions[0].peer = *peer;
+    quic_session_install(&ctx->quic_sessions[0], conn, peer);
     return 0;
 }
 
@@ -919,6 +960,37 @@ static void outbox_move_locked(network_context *ctx, net_connection *dst, net_co
  * queued frames follow the proven connection. Slots that own a stream or have
  * a dial/handshake in flight are left alone. Caller holds ctx->lock.
  */
+/**
+ * True when @p a and @p b are both IP literals naming different addresses.
+ * A DNS name on either side cannot be compared without resolving (not under
+ * the connection lock), so it is not treated as a conflict.
+ */
+static bool host_literals_differ(const char *a, const char *b)
+{
+    unsigned char ba[sizeof(struct in6_addr)];
+    unsigned char bb[sizeof(struct in6_addr)];
+    int fa = 0;
+    int fb = 0;
+    if (inet_pton(AF_INET, a, ba) == 1) {
+        fa = AF_INET;
+    } else if (inet_pton(AF_INET6, a, ba) == 1) {
+        fa = AF_INET6;
+    }
+    if (inet_pton(AF_INET, b, bb) == 1) {
+        fb = AF_INET;
+    } else if (inet_pton(AF_INET6, b, bb) == 1) {
+        fb = AF_INET6;
+    }
+    if (fa == 0 || fb == 0) {
+        return false;
+    }
+    if (fa != fb) {
+        return true;
+    }
+    size_t n = (fa == AF_INET) ? sizeof(struct in_addr) : sizeof(struct in6_addr);
+    return memcmp(ba, bb, n) != 0;
+}
+
 static void conn_adopt_placeholders_locked(network_context *ctx, int idx,
                                            const char *sender_id)
 {
@@ -934,6 +1006,14 @@ static void conn_adopt_placeholders_locked(network_context *ctx, int idx,
         }
         if (conn_tcp_fd(ctx, j) >= 0 || src->hs_inflight ||
             src->info.state == DISLMDB_CONNECTION_CONNECTING) {
+            continue;
+        }
+        /*
+         * The sender id is only as strong as the cluster credential every
+         * member shares; never let a stream from another address take over
+         * the configured route to this peer.
+         */
+        if (host_literals_differ(src->info.hostname, dst->info.hostname)) {
             continue;
         }
         if (src->outbound) {
@@ -2150,10 +2230,11 @@ static int write_framed(network_context *ctx, int fd,
             if (qs) {
                 uint8_t qpkt[4096];
                 size_t qpkt_len = 0;
+                /* Full PN into the nonce: truncating it here repeats nonces every 256 packets. */
                 uint64_t qpn = qs->conn.next_pn_out++;
                 bool from_client = !qs->conn.is_server;
                 int qrc = dislmdb_quic_build_one_rtt_packet(
-                    &qs->conn, from_client, qpn & 0xffu, dgram, total, qpkt,
+                    &qs->conn, from_client, qpn, dgram, total, qpkt,
                     sizeof(qpkt), &qpkt_len);
                 pthread_mutex_unlock(&ctx->lock);
                 free(dgram);
@@ -2849,9 +2930,11 @@ static void *network_thread(void *arg)
                             uint8_t plain[2048];
                             size_t plain_len = 0;
                             bool from_client = qs->conn.is_server;
-                            if (dislmdb_quic_open_one_rtt_packet(
-                                    &qs->conn, from_client, dgram, (size_t)n, &qpn,
+                            if (dislmdb_quic_open_one_rtt_packet_ex(
+                                    &qs->conn, from_client, dgram, (size_t)n,
+                                    qs->have_pn_in, qs->largest_pn_in, &qpn,
                                     plain, sizeof(plain), &plain_len) == 0 &&
+                                quic_session_accept_pn(qs, qpn) &&
                                 plain_len > 0 && plain_len <= sizeof(quic_dqgm)) {
                                 qs->peer = peer;
                                 ctx->stats.total_messages_received++;

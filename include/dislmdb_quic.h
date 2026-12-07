@@ -451,20 +451,40 @@ int dislmdb_quic_client_complete_handshake(
     size_t server_handshake_len, const dislmdb_quic_tls_identity *trust,
     uint8_t *out_client_fin, size_t fin_cap, size_t *out_client_fin_len);
 
+/** Largest packet number (RFC 9000 §17.1: 2^62 - 1). */
+#define DISLMDB_QUIC_PN_MAX ((UINT64_C(1) << 62) - 1u)
+
 /**
  * @brief 1-RTT short-header packet (CRYPTO frame) with app traffic keys.
- * Header: 0x40 | pn_len, DCID (conn->dcid), 1-byte PN, protected payload.
+ * Header: 0x40 | pn_len, DCID (conn->dcid), 1-byte truncated PN, protected payload.
+ *
+ * @param pn Full packet number (≤ DISLMDB_QUIC_PN_MAX); never reuse one under
+ *           the same keys. The AEAD nonce uses all of it; only the low byte
+ *           goes on the wire.
  */
 int dislmdb_quic_build_one_rtt_packet(const dislmdb_quic_conn *conn,
                                       bool from_client, uint64_t pn,
                                       const uint8_t *crypto, size_t crypto_len,
                                       uint8_t *out, size_t out_cap,
                                       size_t *out_len);
+/** As dislmdb_quic_open_one_rtt_packet_ex() with no packet received yet. */
 int dislmdb_quic_open_one_rtt_packet(const dislmdb_quic_conn *conn,
                                      bool from_client, const uint8_t *pkt,
                                      size_t pkt_len, uint64_t *pn_out,
                                      uint8_t *crypto_out, size_t crypto_cap,
                                      size_t *crypto_len);
+/**
+ * @brief Open a 1-RTT packet, recovering the full packet number (RFC 9000
+ *        §A.3) from the 1-byte truncated one and @p largest_pn, the largest
+ *        packet number successfully opened so far (ignored unless
+ *        @p have_largest). Callers own replay rejection of *@p pn_out.
+ */
+int dislmdb_quic_open_one_rtt_packet_ex(const dislmdb_quic_conn *conn,
+                                        bool from_client, const uint8_t *pkt,
+                                        size_t pkt_len, bool have_largest,
+                                        uint64_t largest_pn, uint64_t *pn_out,
+                                        uint8_t *crypto_out, size_t crypto_cap,
+                                        size_t *crypto_len);
 
 #ifdef __cplusplus
 }

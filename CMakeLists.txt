@@ -55,6 +55,12 @@ set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+# Strict C23 hides POSIX/glibc declarations (usleep, strnlen, ...) on Linux.
+# Every target here (library, tests, examples) needs them, as in the Makefile.
+if(UNIX AND NOT APPLE)
+    add_compile_definitions(_GNU_SOURCE)
+endif()
+
 # Clang only (Clang and AppleClang). GCC and others are rejected.
 if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
     message(FATAL_ERROR

@@ -453,6 +453,42 @@ int main(void)
         EXPECT_TRUE(&ctx, "drv_1rtt_body",
                     app_got_len == sizeof(app_msg) - 1 &&
                         memcmp(app_got, app_msg, app_got_len) == 0);
+
+        /*
+         * PN 256 shares the wire byte with PN 0 but must seal under a
+         * different nonce, and the receiver must recover the full PN.
+         */
+        uint8_t pkt256[256];
+        size_t pkt256_len = 0;
+        EXPECT_EQ_INT(&ctx, "pn256_build",
+                      dislmdb_quic_build_one_rtt_packet(&c2, true, 256, app_msg,
+                                                        sizeof(app_msg) - 1, pkt256,
+                                                        sizeof(pkt256), &pkt256_len),
+                      0);
+        EXPECT_TRUE(&ctx, "pn256_new_nonce",
+                    pkt256_len == app_pkt_len &&
+                        memcmp(pkt256 + pkt256_len - 16, app_pkt + app_pkt_len - 16,
+                               16) != 0);
+        uint64_t pn256 = 0;
+        EXPECT_EQ_INT(&ctx, "pn256_open",
+                      dislmdb_quic_open_one_rtt_packet_ex(&s2, true, pkt256, pkt256_len,
+                                                          true, 255, &pn256, app_got,
+                                                          sizeof(app_got), &app_got_len),
+                      0);
+        EXPECT_TRUE(&ctx, "pn256_value", pn256 == 256);
+        /* Loss burst: largest seen is 0, the next delivered packet is 256. */
+        pn256 = 0;
+        EXPECT_EQ_INT(&ctx, "pn256_after_loss",
+                      dislmdb_quic_open_one_rtt_packet_ex(&s2, true, pkt256, pkt256_len,
+                                                          true, 0, &pn256, app_got,
+                                                          sizeof(app_got), &app_got_len),
+                      0);
+        EXPECT_TRUE(&ctx, "pn256_after_loss_value", pn256 == 256);
+        EXPECT_TRUE(&ctx, "pn_max_rejected",
+                    dislmdb_quic_build_one_rtt_packet(&c2, true, DISLMDB_QUIC_PN_MAX + 1u,
+                                                      app_msg, sizeof(app_msg) - 1,
+                                                      pkt256, sizeof(pkt256),
+                                                      &pkt256_len) != 0);
         dislmdb_quic_conn_reset(&c2);
         dislmdb_quic_conn_reset(&s2);
         dislmdb_quic_tls_identity_destroy(sid);

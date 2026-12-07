@@ -268,7 +268,7 @@ int dislmdb_quic_decode_crypto_frame(const uint8_t *data, size_t len,
         return -1;
     }
     o += c2;
-    if (o + plen > len) {
+    if (plen > (uint64_t)(len - o)) {
         return -1;
     }
     *offset = off;
@@ -723,10 +723,15 @@ int dislmdb_quic_open_initial_packet(const dislmdb_quic_conn *conn,
     /* token length */
     uint64_t token_len = 0;
     size_t tc = 0;
-    if (dislmdb_quic_varint_decode(pkt + o, pkt_len - o, &token_len, &tc) != 0) {
+    if (o > pkt_len ||
+        dislmdb_quic_varint_decode(pkt + o, pkt_len - o, &token_len, &tc) != 0) {
         return -1;
     }
-    o += tc + (size_t)token_len;
+    o += tc;
+    if (token_len > (uint64_t)(pkt_len - o)) {
+        return -1;
+    }
+    o += (size_t)token_len;
     uint64_t length_field = 0;
     size_t lc = 0;
     if (dislmdb_quic_varint_decode(pkt + o, pkt_len - o, &length_field, &lc) != 0) {
@@ -767,7 +772,7 @@ int dislmdb_quic_open_initial_packet(const dislmdb_quic_conn *conn,
     size_t hdr_len = pn_offset + pn_len;
     /* length_field = pn_len + ciphertext(payload||tag). */
     if (length_field < pn_len ||
-        hdr_len + ((size_t)length_field - pn_len) > pkt_len) {
+        length_field - pn_len > (uint64_t)(pkt_len - hdr_len)) {
         free(work);
         return -1;
     }
@@ -941,7 +946,8 @@ int dislmdb_quic_open_handshake_packet(const dislmdb_quic_conn *conn,
     size_t o = lh.header_len;
     uint64_t length_field = 0;
     size_t lc = 0;
-    if (dislmdb_quic_varint_decode(pkt + o, pkt_len - o, &length_field, &lc) != 0) {
+    if (o > pkt_len ||
+        dislmdb_quic_varint_decode(pkt + o, pkt_len - o, &length_field, &lc) != 0) {
         return -1;
     }
     o += lc;
@@ -977,7 +983,7 @@ int dislmdb_quic_open_handshake_packet(const dislmdb_quic_conn *conn,
 
     size_t hdr_len = pn_offset + pn_len;
     if (length_field < pn_len ||
-        hdr_len + ((size_t)length_field - pn_len) > pkt_len) {
+        length_field - pn_len > (uint64_t)(pkt_len - hdr_len)) {
         free(work);
         return -1;
     }
@@ -1029,7 +1035,8 @@ int dislmdb_quic_build_one_rtt_packet(const dislmdb_quic_conn *conn,
                                       size_t *out_len)
 {
     if (!conn || !conn->has_app_keys || !out || !out_len ||
-        (crypto_len > 0 && !crypto) || pn > 0xffu || conn->dcid_len == 0) {
+        (crypto_len > 0 && !crypto) || pn > DISLMDB_QUIC_PN_MAX ||
+        conn->dcid_len == 0) {
         return -1;
     }
     const dislmdb_quic_traffic_keys *keys =
@@ -1083,6 +1090,43 @@ int dislmdb_quic_open_one_rtt_packet(const dislmdb_quic_conn *conn,
                                      uint8_t *crypto_out, size_t crypto_cap,
                                      size_t *crypto_len)
 {
+    return dislmdb_quic_open_one_rtt_packet_ex(conn, from_client, pkt, pkt_len,
+                                               false, 0, pn_out, crypto_out,
+                                               crypto_cap, crypto_len);
+}
+
+/** RFC 9000 §A.3 packet number decoding for an 8-bit truncated PN. */
+static uint64_t quic_decode_pn8(bool have_largest, uint64_t largest_pn,
+                                uint8_t truncated)
+{
+    const uint64_t win = 256u;
+    const uint64_t hwin = 128u;
+    uint64_t expected = have_largest ? largest_pn + 1u : 0u;
+    uint64_t candidate = (expected & ~(win - 1u)) | truncated;
+    if (expected >= hwin && candidate <= expected - hwin &&
+        candidate < (UINT64_C(1) << 62) - win) {
+        return candidate + win;
+    }
+    if (candidate > expected + hwin && candidate >= win) {
+        return candidate - win;
+    }
+    return candidate;
+}
+
+/*
+ * After a burst of loss longer than half a window the nearest candidate is
+ * wrong; later windows are tried too. Bounded so a forged packet costs at
+ * most this many AEAD opens.
+ */
+#define QUIC_PN_FORWARD_WINDOWS 8u
+
+int dislmdb_quic_open_one_rtt_packet_ex(const dislmdb_quic_conn *conn,
+                                        bool from_client, const uint8_t *pkt,
+                                        size_t pkt_len, bool have_largest,
+                                        uint64_t largest_pn, uint64_t *pn_out,
+                                        uint8_t *crypto_out, size_t crypto_cap,
+                                        size_t *crypto_len)
+{
     /* Inbound short-header DCID is our SCID. */
     if (!conn || !conn->has_app_keys || !pkt || !pn_out || !crypto_out ||
         !crypto_len || conn->scid_len == 0 ||
@@ -1122,7 +1166,6 @@ int dislmdb_quic_open_one_rtt_packet(const dislmdb_quic_conn *conn,
         return -1;
     }
     work[pn_offset] ^= mask[1];
-    uint64_t pn = work[pn_offset];
     size_t hdr_len = pn_offset + pn_len;
     size_t ct_len = pkt_len - hdr_len;
     if (ct_len < DISLMDB_QUIC_AEAD_TAG_LEN) {
@@ -1132,12 +1175,23 @@ int dislmdb_quic_open_one_rtt_packet(const dislmdb_quic_conn *conn,
 
     uint8_t plain[2048];
     size_t plain_len = 0;
-    if (dislmdb_quic_aead_open(keys, pn, work, hdr_len, work + hdr_len, ct_len,
-                               plain, sizeof(plain), &plain_len) != 0) {
-        free(work);
-        return -1;
+    uint64_t pn = quic_decode_pn8(have_largest, largest_pn, work[pn_offset]);
+    bool opened = false;
+    for (uint32_t w = 0; w <= QUIC_PN_FORWARD_WINDOWS; w++) {
+        if (pn > DISLMDB_QUIC_PN_MAX) {
+            break;
+        }
+        if (dislmdb_quic_aead_open(keys, pn, work, hdr_len, work + hdr_len, ct_len,
+                                   plain, sizeof(plain), &plain_len) == 0) {
+            opened = true;
+            break;
+        }
+        pn += 256u;
     }
     free(work);
+    if (!opened) {
+        return -1;
+    }
 
     uint64_t coff = 0;
     const uint8_t *cpay = NULL;

@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* The checks below are the test: keep them in Release (NDEBUG) builds too. */
+#undef NDEBUG
 #include <assert.h>
 #include <time.h>
 #include <unistd.h>

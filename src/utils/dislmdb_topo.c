@@ -155,25 +155,22 @@ int dislmdb_topo_map_publish(DISLMDB_env *env)
 
 /**
  * Run @p fn under the origin principal (TLS only). Restores prior TLS after.
- * Empty/NULL principal clears TLS so ACL require fails when enable_acl.
+ * Empty/NULL principal runs anonymous (no node-principal fallback), so ACL
+ * require fails when enable_acl.
  */
 static int forward_with_principal(DISLMDB_env *env, const char *principal,
                                   int (*fn)(DISLMDB_env *, void *), void *arg)
 {
-    char saved[DISLMDB_ACL_PRINCIPAL_MAX + 1];
-    memset(saved, 0, sizeof(saved));
-    const char *cur = dislmdb_acl_current_principal(env);
-    if (cur && cur[0] != '\0') {
-        strncpy(saved, cur, DISLMDB_ACL_PRINCIPAL_MAX);
-    }
-    int prc = dislmdb_acl_set_thread_principal(
-        env, (principal && principal[0] != '\0') ? principal : NULL);
+    dislmdb_acl_thread_state saved;
+    dislmdb_acl_thread_save(&saved);
+    int prc = dislmdb_acl_set_thread_asserted(env, principal);
     if (prc != DISLMDB_SUCCESS) {
+        (void)dislmdb_acl_thread_restore(env, &saved);
         return prc;
     }
     int rc = fn(env, arg);
-    (void)dislmdb_acl_set_thread_principal(
-        env, saved[0] != '\0' ? saved : NULL);
+    /* fn's effect is already applied; a failed restore leaves the thread anonymous. */
+    (void)dislmdb_acl_thread_restore(env, &saved);
     return rc;
 }
 

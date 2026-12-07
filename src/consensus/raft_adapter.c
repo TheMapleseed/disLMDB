@@ -16,12 +16,15 @@
 
 #include "dislmdb_errors.h"
 #include "dislmdb_crypto.h"
+#include "dislmdb_internal.h"
 #include "dislmdb_network.h"
 #include "../../Enhanced-Raft-mechanism/raft.h"
 #include "raft_wal.h"
 #include "pbft_adapter.h" /* serialize + apply oplog helpers + HELLO */
 
 #define RAFT_INBOX_MAX 4096u
+/* Digests of recently applied entries; a forwarding follower must observe its own. */
+#define RAFT_APPLIED_RING 1024u
 
 typedef struct raft_inbox_item {
     DISLMDB_MESSAGE_TYPE type;
@@ -32,29 +35,49 @@ typedef struct raft_inbox_item {
 } raft_inbox_item;
 
 typedef struct {
+    raft_inbox_item *head;
+    raft_inbox_item *tail;
+    uint32_t depth;
+    pthread_cond_t cv;
+    pthread_t thread;
+    bool thread_started;
+} raft_queue;
+
+typedef struct {
     DISLMDB_env *env;
     RaftNode *node;
     bool started;
-    /* Phase G: Raft / SYNC work off the network thread. */
+    /*
+     * Phase G: Raft / SYNC work off the network thread. Raft RPCs and
+     * forwarded writes use separate workers: a forwarded write blocks until
+     * commit, and commit needs the AppendEntries replies the RPC worker drains.
+     */
     pthread_mutex_t inbox_mu;
-    pthread_cond_t inbox_cv;
-    pthread_t inbox_thread;
     bool inbox_running;
-    raft_inbox_item *inbox_head;
-    raft_inbox_item *inbox_tail;
-    uint32_t inbox_depth;
+    raft_queue rpc;
+    raft_queue sync;
+    pthread_mutex_t applied_mu;
+    pthread_cond_t applied_cv;
+    uint64_t applied_seq;
+    uint8_t applied_ring[RAFT_APPLIED_RING][DISLMDB_SHA256_DIGEST_LENGTH];
 } raft_adapter_ctx;
 
-static void raft_inbox_clear(raft_adapter_ctx *actx)
+static void raft_queue_clear(raft_queue *q)
 {
-    while (actx->inbox_head) {
-        raft_inbox_item *it = actx->inbox_head;
-        actx->inbox_head = it->next;
+    while (q->head) {
+        raft_inbox_item *it = q->head;
+        q->head = it->next;
         free(it->payload);
         free(it);
     }
-    actx->inbox_tail = NULL;
-    actx->inbox_depth = 0;
+    q->tail = NULL;
+    q->depth = 0;
+}
+
+static void raft_inbox_clear(raft_adapter_ctx *actx)
+{
+    raft_queue_clear(&actx->rpc);
+    raft_queue_clear(&actx->sync);
 }
 
 static int raft_inbox_push(raft_adapter_ctx *actx, DISLMDB_MESSAGE_TYPE type,
@@ -64,8 +87,9 @@ static int raft_inbox_push(raft_adapter_ctx *actx, DISLMDB_MESSAGE_TYPE type,
     if (!payload || payload_size == 0) {
         return DISLMDB_ERR_INVALID_PARAMETER;
     }
+    raft_queue *q = (type == DISLMDB_MESSAGE_SYNC_REQUEST) ? &actx->sync : &actx->rpc;
     pthread_mutex_lock(&actx->inbox_mu);
-    if (!actx->inbox_running || actx->inbox_depth >= RAFT_INBOX_MAX) {
+    if (!actx->inbox_running || q->depth >= RAFT_INBOX_MAX) {
         pthread_mutex_unlock(&actx->inbox_mu);
         return DISLMDB_ERR_IN_PROGRESS;
     }
@@ -86,39 +110,43 @@ static int raft_inbox_push(raft_adapter_ctx *actx, DISLMDB_MESSAGE_TYPE type,
     if (sender_id && sender_id[0] != '\0') {
         strncpy(it->sender_id, sender_id, sizeof(it->sender_id) - 1);
     }
-    if (actx->inbox_tail) {
-        actx->inbox_tail->next = it;
+    if (q->tail) {
+        q->tail->next = it;
     } else {
-        actx->inbox_head = it;
+        q->head = it;
     }
-    actx->inbox_tail = it;
-    actx->inbox_depth++;
-    pthread_cond_signal(&actx->inbox_cv);
+    q->tail = it;
+    q->depth++;
+    pthread_cond_signal(&q->cv);
     pthread_mutex_unlock(&actx->inbox_mu);
     return DISLMDB_SUCCESS;
 }
 
-static void *raft_inbox_main(void *arg)
+/** Blocks for the next item of @p q; NULL once the adapter stops and @p q is drained. */
+static raft_inbox_item *raft_queue_pop(raft_adapter_ctx *actx, raft_queue *q)
+{
+    pthread_mutex_lock(&actx->inbox_mu);
+    while (actx->inbox_running && !q->head) {
+        pthread_cond_wait(&q->cv, &actx->inbox_mu);
+    }
+    raft_inbox_item *it = q->head;
+    if (it) {
+        q->head = it->next;
+        if (!q->head) {
+            q->tail = NULL;
+        }
+        q->depth--;
+    }
+    pthread_mutex_unlock(&actx->inbox_mu);
+    return it;
+}
+
+static void *raft_sync_main(void *arg)
 {
     raft_adapter_ctx *actx = arg;
     DISLMDB_env *env = actx->env;
-    for (;;) {
-        pthread_mutex_lock(&actx->inbox_mu);
-        while (actx->inbox_running && !actx->inbox_head) {
-            pthread_cond_wait(&actx->inbox_cv, &actx->inbox_mu);
-        }
-        if (!actx->inbox_running && !actx->inbox_head) {
-            pthread_mutex_unlock(&actx->inbox_mu);
-            break;
-        }
-        raft_inbox_item *it = actx->inbox_head;
-        actx->inbox_head = it->next;
-        if (!actx->inbox_head) {
-            actx->inbox_tail = NULL;
-        }
-        actx->inbox_depth--;
-        pthread_mutex_unlock(&actx->inbox_mu);
-
+    raft_inbox_item *it;
+    while ((it = raft_queue_pop(actx, &actx->sync)) != NULL) {
         if (it->type == DISLMDB_MESSAGE_SYNC_REQUEST) {
             if (actx->started && raft_is_leader(actx->node)) {
                 const uint8_t *oplog = NULL;
@@ -135,7 +163,20 @@ static void *raft_inbox_main(void *arg)
                     free((void *)oplog);
                 }
             }
-        } else if (it->type == DISLMDB_MESSAGE_ELECTION) {
+        }
+        free(it->payload);
+        free(it);
+    }
+    return NULL;
+}
+
+static void *raft_inbox_main(void *arg)
+{
+    raft_adapter_ctx *actx = arg;
+    DISLMDB_env *env = actx->env;
+    raft_inbox_item *it;
+    while ((it = raft_queue_pop(actx, &actx->rpc)) != NULL) {
+        if (it->type == DISLMDB_MESSAGE_ELECTION) {
             RaftMessage msg;
             if (raft_message_deserialize(it->payload, it->payload_size, &msg) == 0) {
                 (void)raft_handle_message(actx->node, &msg);
@@ -148,6 +189,95 @@ static void *raft_inbox_main(void *arg)
         free(it);
     }
     return NULL;
+}
+
+/** Stop both workers and drop queued items. Safe if either thread never started. */
+static void raft_workers_stop(raft_adapter_ctx *actx)
+{
+    pthread_mutex_lock(&actx->inbox_mu);
+    actx->inbox_running = false;
+    pthread_cond_broadcast(&actx->rpc.cv);
+    pthread_cond_broadcast(&actx->sync.cv);
+    pthread_mutex_unlock(&actx->inbox_mu);
+    if (actx->rpc.thread_started) {
+        pthread_join(actx->rpc.thread, NULL);
+        actx->rpc.thread_started = false;
+    }
+    if (actx->sync.thread_started) {
+        pthread_join(actx->sync.thread, NULL);
+        actx->sync.thread_started = false;
+    }
+    raft_inbox_clear(actx);
+}
+
+static void raft_ctx_sync_destroy(raft_adapter_ctx *actx)
+{
+    pthread_mutex_destroy(&actx->inbox_mu);
+    pthread_cond_destroy(&actx->rpc.cv);
+    pthread_cond_destroy(&actx->sync.cv);
+    pthread_mutex_destroy(&actx->applied_mu);
+    pthread_cond_destroy(&actx->applied_cv);
+}
+
+static void raft_record_applied(raft_adapter_ctx *actx, const uint8_t *data, size_t len)
+{
+    uint8_t digest[DISLMDB_SHA256_DIGEST_LENGTH];
+    if (dislmdb_crypto_sha256(data, len, digest) != 0) {
+        return;
+    }
+    pthread_mutex_lock(&actx->applied_mu);
+    actx->applied_seq++;
+    memcpy(actx->applied_ring[actx->applied_seq % RAFT_APPLIED_RING], digest,
+           sizeof(digest));
+    pthread_cond_broadcast(&actx->applied_cv);
+    pthread_mutex_unlock(&actx->applied_mu);
+}
+
+/**
+ * Wait until an entry with @p digest is applied after @p since_seq, or until
+ * @p deadline_ms (dislmdb_get_time_ms clock).
+ */
+static int raft_wait_applied(raft_adapter_ctx *actx, const uint8_t *digest,
+                             uint64_t since_seq, uint64_t deadline_ms)
+{
+    uint64_t scanned = since_seq;
+    pthread_mutex_lock(&actx->applied_mu);
+    for (;;) {
+        if (actx->applied_seq - scanned > RAFT_APPLIED_RING) {
+            /* Ring wrapped past unscanned entries; resume at the oldest kept. */
+            scanned = actx->applied_seq - RAFT_APPLIED_RING;
+        }
+        while (scanned < actx->applied_seq) {
+            scanned++;
+            if (dislmdb_crypto_secure_eq(actx->applied_ring[scanned % RAFT_APPLIED_RING],
+                                         digest, DISLMDB_SHA256_DIGEST_LENGTH)) {
+                pthread_mutex_unlock(&actx->applied_mu);
+                return DISLMDB_SUCCESS;
+            }
+        }
+        /* Lock order: applied_mu before inbox_mu (never the reverse). */
+        pthread_mutex_lock(&actx->inbox_mu);
+        bool running = actx->inbox_running;
+        pthread_mutex_unlock(&actx->inbox_mu);
+        uint64_t now = dislmdb_get_time_ms();
+        if (now >= deadline_ms || !running) {
+            pthread_mutex_unlock(&actx->applied_mu);
+            return DISLMDB_ERR_CONSENSUS_TIMEOUT;
+        }
+        uint64_t wait_ms = deadline_ms - now;
+        if (wait_ms > 50u) {
+            wait_ms = 50u; /* re-check shutdown regularly */
+        }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += (time_t)(wait_ms / 1000u);
+        ts.tv_nsec += (long)(wait_ms % 1000u) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec++;
+            ts.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&actx->applied_cv, &actx->applied_mu, &ts);
+    }
 }
 
 static void raft_outbound(const RaftMessage *msg, void *user_data)
@@ -186,8 +316,11 @@ static void raft_apply(uint64_t index, const uint8_t *data, size_t len, void *us
         return;
     }
     (void)dislmdb_pbft_apply_transaction(env, data, len);
-    env->pbft_state.sequence = (uint32_t)raft_commit_index(
-        ((raft_adapter_ctx *)env->consensus_context)->node);
+    raft_adapter_ctx *actx = env->consensus_context;
+    if (actx) {
+        raft_record_applied(actx, data, len);
+        env->pbft_state.sequence = (uint32_t)raft_commit_index(actx->node);
+    }
 }
 
 static void raft_sync_peers_from_env(raft_adapter_ctx *actx)
@@ -295,15 +428,33 @@ int dislmdb_raft_init(DISLMDB_env *env)
     }
     actx->env = env;
     actx->started = false;
-    if (pthread_mutex_init(&actx->inbox_mu, NULL) != 0 ||
-        pthread_cond_init(&actx->inbox_cv, NULL) != 0) {
+    bool mu_ok = pthread_mutex_init(&actx->inbox_mu, NULL) == 0;
+    bool rpc_ok = pthread_cond_init(&actx->rpc.cv, NULL) == 0;
+    bool sync_ok = pthread_cond_init(&actx->sync.cv, NULL) == 0;
+    bool amu_ok = pthread_mutex_init(&actx->applied_mu, NULL) == 0;
+    bool acv_ok = pthread_cond_init(&actx->applied_cv, NULL) == 0;
+    if (!mu_ok || !rpc_ok || !sync_ok || !amu_ok || !acv_ok) {
+        if (mu_ok) {
+            pthread_mutex_destroy(&actx->inbox_mu);
+        }
+        if (rpc_ok) {
+            pthread_cond_destroy(&actx->rpc.cv);
+        }
+        if (sync_ok) {
+            pthread_cond_destroy(&actx->sync.cv);
+        }
+        if (amu_ok) {
+            pthread_mutex_destroy(&actx->applied_mu);
+        }
+        if (acv_ok) {
+            pthread_cond_destroy(&actx->applied_cv);
+        }
         free(actx);
         return DISLMDB_ERR_THREAD_ERROR;
     }
     actx->node = raft_create(&cfg, raft_outbound, raft_apply, env);
     if (!actx->node) {
-        pthread_mutex_destroy(&actx->inbox_mu);
-        pthread_cond_destroy(&actx->inbox_cv);
+        raft_ctx_sync_destroy(actx);
         free(actx);
         return DISLMDB_ERR_MEMORY_ERROR;
     }
@@ -316,27 +467,18 @@ int dislmdb_raft_init(DISLMDB_env *env)
     strncpy(env->pbft_state.primary_id, "", sizeof(env->pbft_state.primary_id) - 1);
 
     actx->inbox_running = true;
-    if (pthread_create(&actx->inbox_thread, NULL, raft_inbox_main, actx) != 0) {
-        actx->inbox_running = false;
-        raft_destroy(actx->node);
-        pthread_mutex_destroy(&actx->inbox_mu);
-        pthread_cond_destroy(&actx->inbox_cv);
-        free(actx);
-        env->consensus_context = NULL;
-        return DISLMDB_ERR_THREAD_ERROR;
+    actx->rpc.thread_started =
+        pthread_create(&actx->rpc.thread, NULL, raft_inbox_main, actx) == 0;
+    actx->sync.thread_started = actx->rpc.thread_started &&
+        pthread_create(&actx->sync.thread, NULL, raft_sync_main, actx) == 0;
+    int rc = DISLMDB_ERR_THREAD_ERROR;
+    if (actx->sync.thread_started) {
+        rc = dislmdb_network_set_message_callback(env, dislmdb_raft_message_handler, env);
     }
-
-    int rc = dislmdb_network_set_message_callback(env, dislmdb_raft_message_handler, env);
     if (rc != DISLMDB_SUCCESS) {
-        pthread_mutex_lock(&actx->inbox_mu);
-        actx->inbox_running = false;
-        pthread_cond_signal(&actx->inbox_cv);
-        pthread_mutex_unlock(&actx->inbox_mu);
-        pthread_join(actx->inbox_thread, NULL);
-        raft_inbox_clear(actx);
+        raft_workers_stop(actx);
         raft_destroy(actx->node);
-        pthread_mutex_destroy(&actx->inbox_mu);
-        pthread_cond_destroy(&actx->inbox_cv);
+        raft_ctx_sync_destroy(actx);
         free(actx);
         env->consensus_context = NULL;
         return rc;
@@ -395,14 +537,12 @@ int dislmdb_raft_shutdown(DISLMDB_env *env)
     raft_adapter_ctx *actx = env->consensus_context;
     pthread_mutex_lock(&actx->inbox_mu);
     actx->inbox_running = false;
-    pthread_cond_signal(&actx->inbox_cv);
     pthread_mutex_unlock(&actx->inbox_mu);
-    pthread_join(actx->inbox_thread, NULL);
-    raft_inbox_clear(actx);
+    /* Wakes a forwarded write blocked in raft_propose before joining its worker. */
     raft_stop(actx->node);
+    raft_workers_stop(actx);
     raft_destroy(actx->node);
-    pthread_mutex_destroy(&actx->inbox_mu);
-    pthread_cond_destroy(&actx->inbox_cv);
+    raft_ctx_sync_destroy(actx);
     free(actx);
     env->consensus_context = NULL;
     env->consensus_running = false;
@@ -453,7 +593,13 @@ static int raft_propose_owned(DISLMDB_env *env, uint8_t *data, size_t size)
     RaftNode *node = actx->node;
     env->consensus_proposes++;
 
+    /* Only an election in progress is worth waiting out; a known leader gets the forward. */
     for (int i = 0; i < 50 && !raft_is_leader(node); i++) {
+        char known[RAFT_NODE_ID_LEN];
+        raft_leader_id(node, known);
+        if (known[0] != '\0') {
+            break;
+        }
         struct timespec ts = {.tv_sec = 0, .tv_nsec = 20 * 1000 * 1000};
         nanosleep(&ts, NULL);
     }
@@ -462,10 +608,25 @@ static int raft_propose_owned(DISLMDB_env *env, uint8_t *data, size_t size)
     if (err == RAFT_ERR_NOT_LEADER) {
         char leader[RAFT_NODE_ID_LEN];
         raft_leader_id(node, leader);
-        if (leader[0] == '\0') {
+        if (leader[0] == '\0' ||
+            strncmp(leader, env->local_node_id, RAFT_NODE_ID_LEN) == 0) {
             free(data);
             return DISLMDB_ERR_NO_LEADER;
         }
+        /*
+         * The leader proposes exactly these oplog bytes (SYN2 unwrap yields
+         * them verbatim), so success means this digest was applied locally
+         * after the forward, not that some other entry was.
+         */
+        uint8_t digest[DISLMDB_SHA256_DIGEST_LENGTH];
+        if (dislmdb_crypto_sha256(data, size, digest) != 0) {
+            free(data);
+            return DISLMDB_ERR_CONSENSUS_FAILED;
+        }
+        pthread_mutex_lock(&actx->applied_mu);
+        uint64_t since_seq = actx->applied_seq;
+        pthread_mutex_unlock(&actx->applied_mu);
+        uint64_t deadline_ms = dislmdb_get_time_ms() + env->config.consensus.timeout_ms;
         uint8_t *wrapped = NULL;
         size_t wrapped_len = 0;
         int wrc = dislmdb_sync_wrap_oplog(env, data, size, &wrapped, &wrapped_len);
@@ -487,15 +648,9 @@ static int raft_propose_owned(DISLMDB_env *env, uint8_t *data, size_t size)
         if (rc != DISLMDB_SUCCESS) {
             return rc;
         }
-        uint64_t before = raft_last_applied(node);
-        uint64_t start = (uint64_t)time(NULL) * 1000ull;
-        while (raft_last_applied(node) <= before) {
-            uint64_t now = (uint64_t)time(NULL) * 1000ull;
-            if (now - start > env->config.consensus.timeout_ms) {
-                return DISLMDB_ERR_CONSENSUS_TIMEOUT;
-            }
-            struct timespec ts = {.tv_sec = 0, .tv_nsec = 20 * 1000 * 1000};
-            nanosleep(&ts, NULL);
+        rc = raft_wait_applied(actx, digest, since_seq, deadline_ms);
+        if (rc != DISLMDB_SUCCESS) {
+            return rc;
         }
         env->pbft_state.sequence = (uint32_t)raft_commit_index(node);
         raft_record_commit(env);

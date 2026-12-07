@@ -128,6 +128,34 @@ static inline int it_wait_leader(DISLMDB_env *envs[], int n, char *out,
     return -1;
 }
 
+/**
+ * Like it_wait_leader(), but after a kill: only accept a leader that is still
+ * open (non-NULL in @p envs, named by @p names) and reports itself as leader.
+ * Survivors keep naming the dead leader until they time it out.
+ */
+static inline int it_wait_live_leader(DISLMDB_env *envs[], const char *const names[],
+                                      int n, char *out, size_t out_sz, int ms)
+{
+    int w = 0;
+    while (w < ms) {
+        for (int i = 0; i < n; i++) {
+            if (!envs[i]) {
+                continue;
+            }
+            char leader[64] = {0};
+            if (dislmdb_get_leader(envs[i], leader, sizeof(leader)) == 0 &&
+                strcmp(leader, names[i]) == 0) {
+                strncpy(out, leader, out_sz - 1);
+                out[out_sz - 1] = '\0';
+                return 0;
+            }
+        }
+        usleep(50 * 1000);
+        w += 50;
+    }
+    return -1;
+}
+
 typedef struct it_raft_opts {
     const char *path;
     const char *name;

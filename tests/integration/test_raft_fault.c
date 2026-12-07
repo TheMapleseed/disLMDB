@@ -109,7 +109,9 @@ int main(void)
     }
 
     memset(leader, 0, sizeof(leader));
-    EXPECT_EQ_INT(&ctx, "reelect", it_wait_leader(envs, 3, leader, sizeof(leader), 12000), 0);
+    static const char *const names[3] = {"raft-a", "raft-b", "raft-c"};
+    EXPECT_EQ_INT(&ctx, "reelect",
+                  it_wait_live_leader(envs, names, 3, leader, sizeof(leader), 12000), 0);
     EXPECT_TRUE(&ctx, "leader2", leader[0] != '\0');
 
     writer = NULL;

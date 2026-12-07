@@ -664,7 +664,8 @@ int dislmdb_persist_load(DISLMDB_env *env)
     mdb_txn_abort(txn);
 
     if (have_enable_acl_key) {
-        env->config.enable_acl = enable_acl_from_disk;
+        /* Disk may only tighten: an opener's explicit enable_acl=true always holds. */
+        env->config.enable_acl = env->config.enable_acl || enable_acl_from_disk;
     } else if (!env->config.enable_acl &&
                (env->acl_grant_count > 0 || env->acl_prefix_grant_count > 0 ||
                 env->acl_role_count > 0 || env->acl_delegate_count > 0)) {

@@ -15,10 +15,27 @@
 
 static pthread_key_t acl_tls_key;
 static pthread_once_t acl_tls_once = PTHREAD_ONCE_INIT;
+/*
+ * TLS value marking an explicitly anonymous caller (e.g. a forwarded request
+ * that asserted no principal). Unlike an unset TLS it never falls back to the
+ * node principal. Static, so setting it cannot fail and it is never freed.
+ */
+static char acl_tls_anonymous[1];
 
 static void acl_tls_dtor(void *p)
 {
-    free(p);
+    if (p != acl_tls_anonymous) {
+        free(p);
+    }
+}
+
+static void acl_tls_release(void)
+{
+    char *prev = (char *)pthread_getspecific(acl_tls_key);
+    if (prev) {
+        (void)pthread_setspecific(acl_tls_key, NULL);
+        acl_tls_dtor(prev);
+    }
 }
 
 static void acl_tls_make_key(void)
@@ -35,6 +52,9 @@ const char *dislmdb_acl_current_principal(DISLMDB_env *env)
 {
     acl_tls_ensure();
     const char *tls = (const char *)pthread_getspecific(acl_tls_key);
+    if (tls == acl_tls_anonymous) {
+        return "";
+    }
     if (tls && tls[0] != '\0') {
         return tls;
     }
@@ -44,15 +64,64 @@ const char *dislmdb_acl_current_principal(DISLMDB_env *env)
     return "";
 }
 
+int dislmdb_acl_set_thread_anonymous(DISLMDB_env *env)
+{
+    (void)env;
+    acl_tls_ensure();
+    acl_tls_release();
+    if (pthread_setspecific(acl_tls_key, acl_tls_anonymous) != 0) {
+        return DISLMDB_ERR_MEMORY_ERROR;
+    }
+    return DISLMDB_SUCCESS;
+}
+
+int dislmdb_acl_set_thread_asserted(DISLMDB_env *env, const char *principal)
+{
+    if (!principal || principal[0] == '\0') {
+        return dislmdb_acl_set_thread_anonymous(env);
+    }
+    return dislmdb_acl_set_thread_principal(env, principal);
+}
+
+void dislmdb_acl_thread_save(dislmdb_acl_thread_state *st)
+{
+    acl_tls_ensure();
+    memset(st, 0, sizeof(*st));
+    const char *tls = (const char *)pthread_getspecific(acl_tls_key);
+    if (!tls) {
+        st->kind = DISLMDB_ACL_THREAD_UNSET;
+    } else if (tls == acl_tls_anonymous) {
+        st->kind = DISLMDB_ACL_THREAD_ANONYMOUS;
+    } else {
+        st->kind = DISLMDB_ACL_THREAD_PRINCIPAL;
+        strncpy(st->principal, tls, DISLMDB_ACL_PRINCIPAL_MAX);
+    }
+}
+
+int dislmdb_acl_thread_restore(DISLMDB_env *env, const dislmdb_acl_thread_state *st)
+{
+    switch (st->kind) {
+        case DISLMDB_ACL_THREAD_PRINCIPAL: {
+            int rc = dislmdb_acl_set_thread_principal(env, st->principal);
+            if (rc != DISLMDB_SUCCESS) {
+                /* Fail closed: never leave the thread on the node fallback. */
+                (void)dislmdb_acl_set_thread_anonymous(env);
+            }
+            return rc;
+        }
+        case DISLMDB_ACL_THREAD_ANONYMOUS:
+            return dislmdb_acl_set_thread_anonymous(env);
+        case DISLMDB_ACL_THREAD_UNSET:
+        default:
+            return dislmdb_acl_set_thread_principal(env, NULL);
+    }
+}
+
 int dislmdb_acl_set_thread_principal(DISLMDB_env *env, const char *principal)
 {
     (void)env;
     acl_tls_ensure();
-    char *prev = (char *)pthread_getspecific(acl_tls_key);
-    if (prev) {
-        free(prev);
-        (void)pthread_setspecific(acl_tls_key, NULL);
-    }
+    acl_tls_release();
     if (!principal || principal[0] == '\0') {
         return DISLMDB_SUCCESS;
     }

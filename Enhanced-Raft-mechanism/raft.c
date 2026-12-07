@@ -29,6 +29,8 @@ struct RaftNode {
     uint64_t log_base_term; /* term of last_included entry */
     uint64_t commit_index;
     uint64_t last_applied;
+    /* One thread applies at a time; the lock is dropped around each FSM apply. */
+    bool applying;
     /* Growable peer tables (cfg.peer_count is authoritative length). */
     char (*peers)[RAFT_NODE_ID_LEN];
     uint32_t peer_cap;
@@ -60,8 +62,6 @@ struct RaftNode {
     uint64_t last_heartbeat_ms;
     uint64_t last_learner_ae_ms; /* dedicated cross-region / learner AE lane */
     uint32_t learner_ae_ms;      /* resolved cadence (cfg or 4× heartbeat) */
-    bool propose_inflight;
-    uint64_t propose_index;
 };
 
 /** Who receives this AppendEntries / InstallSnapshot sweep. */
@@ -689,13 +689,24 @@ static void become_follower(RaftNode *n, uint64_t term)
     if (dirty) {
         persist_hard_state_locked(n);
     }
+    /* Proposers re-check whether their entry survives the leadership change. */
+    pthread_cond_broadcast(&n->commit_cv);
 }
 
 static void apply_committed(RaftNode *n)
 {
+    /*
+     * The active applier re-checks commit_index after every entry, so a
+     * concurrent caller can leave; applying in parallel would reorder writes.
+     */
+    if (n->applying) {
+        return;
+    }
+    n->applying = true;
     while (n->last_applied < n->commit_index) {
-        n->last_applied++;
-        int li = log_slot(n, n->last_applied);
+        /* last_applied advances only after the FSM apply, so waiters never see it early. */
+        const uint64_t next = n->last_applied + 1;
+        int li = log_slot(n, next);
         if (li >= 0 && n->apply) {
             const uint8_t *d = n->log[li].data;
             size_t dl = n->log[li].data_len;
@@ -715,11 +726,15 @@ static void apply_committed(RaftNode *n)
                 pthread_mutex_lock(&n->lock);
             }
         }
-        if (n->propose_inflight && n->propose_index == n->last_applied) {
-            n->propose_inflight = false;
-            pthread_cond_broadcast(&n->commit_cv);
+        /* A snapshot install during the unlocked apply may already be past next. */
+        if (n->last_applied < next) {
+            n->last_applied = next;
         }
+        /* Every concurrent proposer waits on its own index. */
+        pthread_cond_broadcast(&n->commit_cv);
     }
+    n->applying = false;
+    pthread_cond_broadcast(&n->commit_cv);
     persist_hard_state_locked(n);
 }
 
@@ -1057,7 +1072,10 @@ void raft_stop(RaftNode *node)
     if (!node || !node->running) {
         return;
     }
+    pthread_mutex_lock(&node->lock);
     node->running = false;
+    pthread_cond_broadcast(&node->commit_cv);
+    pthread_mutex_unlock(&node->lock);
     pthread_join(node->tick_thread, NULL);
 }
 
@@ -1167,8 +1185,9 @@ static RaftError append_and_wait_locked(RaftNode *node,
     if (is_membership_entry(owned_data, len)) {
         activate_membership_locked(node, owned_data, len);
     }
-    node->propose_inflight = true;
-    node->propose_index = node->log[idx].index;
+    /* send_msg() drops the lock, so the log may change under us: keep copies. */
+    const uint64_t my_index = node->log[idx].index;
+    const uint64_t my_term = node->log[idx].term;
 
     /*
      * Local-only commit when no other voters must ack: plain solo, or a joint
@@ -1176,17 +1195,19 @@ static RaftError append_and_wait_locked(RaftNode *node,
      */
     if ((!node->in_joint && node->cfg.peer_count == 0) ||
         (node->in_joint && node->old_peer_count == 0 && node->new_peer_count == 0)) {
-        node->commit_index = node->log[idx].index;
+        if (node->commit_index < my_index) {
+            node->commit_index = my_index;
+        }
+        /* May return at once if another thread is applying; the wait below covers it. */
         apply_committed(node);
-        return RAFT_OK;
+    } else {
+        /* Quorum path first — learners are not on the critical commit path. */
+        broadcast_append(node, false, RAFT_AE_VOTERS);
+        /* Self-only voter majority (all peers learners) must commit without AE acks. */
+        advance_commit(node);
+        /* Opportunistic mirror push (dedicated lane; does not pace voter HB). */
+        broadcast_append(node, false, RAFT_AE_LEARNERS);
     }
-
-    /* Quorum path first — learners are not on the critical commit path. */
-    broadcast_append(node, false, RAFT_AE_VOTERS);
-    /* Self-only voter majority (all peers learners) must commit without AE acks. */
-    advance_commit(node);
-    /* Opportunistic mirror push (dedicated lane; does not pace voter HB). */
-    broadcast_append(node, false, RAFT_AE_LEARNERS);
 
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
@@ -1196,14 +1217,37 @@ static RaftError append_and_wait_locked(RaftNode *node,
         deadline.tv_sec++;
         deadline.tv_nsec -= 1000000000L;
     }
-    while (node->propose_inflight && node->last_applied < node->propose_index) {
+    while (node->last_applied < my_index) {
+        if (!node->running) {
+            return RAFT_ERR_STATE;
+        }
+        if (node->role != RAFT_LEADER && my_index > node->log_base) {
+            int ps = log_slot(node, my_index);
+            if (ps < 0 || node->log[ps].term != my_term) {
+                /* Truncated by a newer leader: it can never commit here. */
+                return RAFT_ERR_NOT_LEADER;
+            }
+        }
         int wr = pthread_cond_timedwait(&node->commit_cv, &node->lock, &deadline);
-        if (wr == ETIMEDOUT) {
-            node->propose_inflight = false;
+        if (wr == ETIMEDOUT && node->last_applied < my_index) {
             return RAFT_ERR_TIMEOUT;
         }
     }
-    return RAFT_OK;
+    /*
+     * Applied through my_index; it is ours only if the term still matches.
+     * A newer leader may have overwritten an uncommitted entry at that index.
+     */
+    int si = log_slot(node, my_index);
+    uint64_t applied_term = 0;
+    if (si >= 0) {
+        applied_term = node->log[si].term;
+    } else if (my_index == node->log_base) {
+        applied_term = node->log_base_term;
+    } else {
+        /* Compacted into a snapshot: only committed entries are compacted. */
+        return RAFT_OK;
+    }
+    return applied_term == my_term ? RAFT_OK : RAFT_ERR_NOT_LEADER;
 }
 
 static bool peer_sets_equal(const char a[][RAFT_NODE_ID_LEN], uint32_t ac,
@@ -1594,6 +1638,13 @@ static void handle_install_snapshot(RaftNode *n, const RaftMessage *msg)
         send_msg(n, &reply);
         return;
     }
+    /*
+     * An in-flight apply holds a pointer into the log that the truncate and
+     * compaction below free; wait it out and keep appliers off during restore.
+     */
+    while (n->applying) {
+        pthread_cond_wait(&n->commit_cv, &n->lock);
+    }
     /* Behind the snapshot: need FSM dump (entries[0] or snapshot_data). */
     if (n->last_applied < included) {
         const uint8_t *fsm = msg->snapshot_data;
@@ -1610,9 +1661,12 @@ static void handle_install_snapshot(RaftNode *n, const RaftMessage *msg)
         }
         raft_fsm_restore_fn restore = n->fsm_restore;
         void *ud = n->user_data;
+        n->applying = true;
         pthread_mutex_unlock(&n->lock);
         int rrc = restore(included, included_term, fsm, fsm_len, ud);
         pthread_mutex_lock(&n->lock);
+        n->applying = false;
+        pthread_cond_broadcast(&n->commit_cv);
         if (rrc != 0) {
             reply.success = false;
             send_msg(n, &reply);

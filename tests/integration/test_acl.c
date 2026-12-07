@@ -5,6 +5,8 @@
 #include "../harness/test_harness.h"
 #include "dislmdb.h"
 #include "dislmdb_errors.h"
+#include "dislmdb_crypto.h"
+#include "dislmdb_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +70,91 @@ static int try_get(DISLMDB_env *env, const char *ks, char *out, size_t cap)
     }
     dislmdb_txn_abort(txn);
     return rc;
+}
+
+/* OPLG v1 with one PUT kv/k=v; returns length written to @p out (cap ≥ 64). */
+static size_t build_put_oplog(uint8_t *out)
+{
+    size_t o = 0;
+    dislmdb_write_u32(out + o, DISLMDB_OPLOG_MAGIC); o += 4;
+    dislmdb_write_u32(out + o, 1); o += 4;
+    dislmdb_write_u32(out + o, 1); o += 4;
+    dislmdb_write_u32(out + o, (uint32_t)DISLMDB_OP_TYPE_PUT); o += 4;
+    dislmdb_write_u16(out + o, 2); o += 2;
+    memcpy(out + o, "kv", 2); o += 2;
+    dislmdb_write_u32(out + o, 1); o += 4;
+    out[o++] = 'k';
+    dislmdb_write_u32(out + o, 1); o += 4;
+    out[o++] = 'v';
+    dislmdb_write_u32(out + o, 0); o += 4;
+    return o;
+}
+
+/* SYN2 wrap: magic | origin_len | origin | principal_len | principal | oplog. */
+static size_t build_syn2(uint8_t *out, const char *origin, const char *principal,
+                         const uint8_t *oplog, size_t oplog_len)
+{
+    size_t o = 0;
+    size_t olen = strlen(origin);
+    size_t plen = strlen(principal);
+    dislmdb_write_u32(out + o, DISLMDB_SYNC_WRAP_MAGIC); o += 4;
+    out[o++] = (uint8_t)olen;
+    memcpy(out + o, origin, olen); o += olen;
+    out[o++] = (uint8_t)plen;
+    memcpy(out + o, principal, plen); o += plen;
+    memcpy(out + o, oplog, oplog_len); o += oplog_len;
+    return o;
+}
+
+/*
+ * Remote assertions must never borrow this node's principal: an empty
+ * asserted principal is anonymous, and an unattributed SYN2 is refused.
+ */
+static void check_remote_principal(test_ctx_t *ctx, DISLMDB_env *env)
+{
+    /* alice holds DISLMDB_ACL_ALL from the bootstrap grant above. */
+    EXPECT_EQ_INT(ctx, "remote_as_alice", dislmdb_acl_set_principal(env, "alice"), 0);
+
+    uint8_t oplog[64];
+    size_t oplog_len = build_put_oplog(oplog);
+    EXPECT_EQ_INT(ctx, "remote_named_ok",
+                  dislmdb_acl_authorize_oplog(env, "alice", oplog, oplog_len), 0);
+    EXPECT_EQ_INT(ctx, "remote_empty_is_anonymous",
+                  dislmdb_acl_authorize_oplog(env, NULL, oplog, oplog_len),
+                  DISLMDB_ERR_NOT_AUTHORIZED);
+    EXPECT_EQ_INT(ctx, "remote_restores_local", try_put(env, "after_remote", "v"), 0);
+
+    EXPECT_EQ_INT(ctx, "anon_set", dislmdb_acl_set_thread_anonymous(env), 0);
+    EXPECT_STREQ(ctx, "anon_no_fallback", dislmdb_acl_current_principal(env), "");
+    EXPECT_EQ_INT(ctx, "anon_denied", dislmdb_acl_require(env, DISLMDB_ACL_WRITE),
+                  DISLMDB_ERR_NOT_AUTHORIZED);
+    dislmdb_acl_thread_state st;
+    dislmdb_acl_thread_save(&st);
+    EXPECT_EQ_INT(ctx, "anon_restore_named", dislmdb_acl_set_thread_principal(env, "alice"),
+                  0);
+    EXPECT_EQ_INT(ctx, "anon_restore", dislmdb_acl_thread_restore(env, &st), 0);
+    EXPECT_EQ_INT(ctx, "anon_restored_denied", dislmdb_acl_require(env, DISLMDB_ACL_WRITE),
+                  DISLMDB_ERR_NOT_AUTHORIZED);
+    EXPECT_EQ_INT(ctx, "back_to_alice", dislmdb_acl_set_principal(env, "alice"), 0);
+
+    uint8_t wrapped[160];
+    size_t wlen = build_syn2(wrapped, "peer-x", "", oplog, oplog_len);
+    const uint8_t *inner = NULL;
+    size_t inner_len = 0;
+    bool owned = false;
+    EXPECT_EQ_INT(ctx, "syn2_unattributed",
+                  dislmdb_sync_unwrap_authorize(env, "", wrapped, wlen, &inner,
+                                                &inner_len, &owned),
+                  DISLMDB_ERR_NOT_AUTHORIZED);
+    EXPECT_EQ_INT(ctx, "syn2_origin_mismatch",
+                  dislmdb_sync_unwrap_authorize(env, "peer-y", wrapped, wlen, &inner,
+                                                &inner_len, &owned),
+                  DISLMDB_ERR_NOT_AUTHORIZED);
+    EXPECT_EQ_INT(ctx, "syn2_no_principal_anonymous",
+                  dislmdb_sync_unwrap_authorize(env, "peer-x", wrapped, wlen, &inner,
+                                                &inner_len, &owned),
+                  DISLMDB_ERR_NOT_AUTHORIZED);
+    EXPECT_EQ_INT(ctx, "syn2_keeps_local", try_put(env, "after_syn2", "v"), 0);
 }
 
 int main(void)
@@ -304,6 +391,31 @@ int main(void)
     EXPECT_EQ_INT(&ctx, "dave_gone", try_put(env, "dave/z", "n"),
                   DISLMDB_ERR_NOT_AUTHORIZED);
 
+    check_remote_principal(&ctx, env);
+
+    dislmdb_env_close(env);
+    rm_rf(DBPATH);
+
+    /* A stored enable_acl=0 must not switch off ACL the opener asked for. */
+    mkdir(DBPATH, 0700);
+    EXPECT_EQ_INT(&ctx, "downgrade_create", dislmdb_env_create(&env), 0);
+    dislmdb_env_config_init(&cfg);
+    cfg.path = DBPATH;
+    cfg.mapsize = 8 * 1024 * 1024;
+    cfg.maxdbs = 8;
+    cfg.consensus.mechanism = DISLMDB_CONSENSUS_PBFT;
+    cfg.consensus.fault_tolerance = 0;
+    cfg.consensus.persist_state = true;
+    cfg.enable_acl = false;
+    EXPECT_EQ_INT(&ctx, "downgrade_open_off", dislmdb_env_open(env, &cfg), 0);
+    EXPECT_EQ_INT(&ctx, "downgrade_put_off", try_put(env, "k", "v"), 0);
+    dislmdb_env_close(env);
+    env = NULL;
+    EXPECT_EQ_INT(&ctx, "downgrade_recreate", dislmdb_env_create(&env), 0);
+    cfg.enable_acl = true;
+    EXPECT_EQ_INT(&ctx, "downgrade_open_on", dislmdb_env_open(env, &cfg), 0);
+    EXPECT_EQ_INT(&ctx, "downgrade_enforced", try_put(env, "k2", "v"),
+                  DISLMDB_ERR_NOT_AUTHORIZED);
     dislmdb_env_close(env);
     rm_rf(DBPATH);
 

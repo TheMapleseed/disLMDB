@@ -666,15 +666,12 @@ int dislmdb_acl_authorize_oplog(DISLMDB_env *env, const char *principal,
     uint32_t count = dislmdb_read_u32(data + 8);
     size_t o = 12;
 
-    char saved[DISLMDB_ACL_PRINCIPAL_MAX + 1];
-    memset(saved, 0, sizeof(saved));
-    const char *cur = dislmdb_acl_current_principal(env);
-    if (cur && cur[0] != '\0') {
-        strncpy(saved, cur, DISLMDB_ACL_PRINCIPAL_MAX);
-    }
-    int prc = dislmdb_acl_set_thread_principal(
-        env, (principal && principal[0] != '\0') ? principal : NULL);
+    /* Remote assertion: an empty principal is anonymous, not this node. */
+    dislmdb_acl_thread_state saved;
+    dislmdb_acl_thread_save(&saved);
+    int prc = dislmdb_acl_set_thread_asserted(env, principal);
     if (prc != DISLMDB_SUCCESS) {
+        (void)dislmdb_acl_thread_restore(env, &saved);
         return prc;
     }
 
@@ -725,9 +722,8 @@ int dislmdb_acl_authorize_oplog(DISLMDB_env *env, const char *principal,
             }
         }
     }
-    (void)dislmdb_acl_set_thread_principal(
-        env, saved[0] != '\0' ? saved : NULL);
-    return rc;
+    int rrc = dislmdb_acl_thread_restore(env, &saved);
+    return rc != DISLMDB_SUCCESS ? rc : rrc;
 }
 
 int dislmdb_sync_wrap_oplog(DISLMDB_env *env, const uint8_t *oplog, size_t oplog_len,
@@ -803,8 +799,12 @@ int dislmdb_sync_unwrap_authorize(DISLMDB_env *env, const char *sender_id,
         memcpy(origin, data + o, olen);
     }
     o += olen;
-    if (sender_id && sender_id[0] != '\0' &&
-        strncmp(origin, sender_id, 63) != 0) {
+    if (!sender_id || sender_id[0] == '\0') {
+        /* Unattributed frame: origin is unverifiable, so delegation can't be trusted. */
+        if (env->config.enable_acl) {
+            return DISLMDB_ERR_NOT_AUTHORIZED;
+        }
+    } else if (strncmp(origin, sender_id, 63) != 0) {
         return DISLMDB_ERR_NOT_AUTHORIZED;
     }
     uint8_t plen = data[o++];

@@ -224,6 +224,34 @@ const char *dislmdb_acl_current_principal(DISLMDB_env *env);
  */
 int dislmdb_acl_set_thread_principal(DISLMDB_env *env, const char *principal);
 
+/**
+ * Mark this thread anonymous: dislmdb_acl_current_principal() returns ""
+ * with no env fallback, so every ACL requirement fails while enable_acl.
+ */
+int dislmdb_acl_set_thread_anonymous(DISLMDB_env *env);
+
+/**
+ * Act as a principal asserted by a remote peer. NULL/"" is anonymous, never
+ * the local node principal.
+ */
+int dislmdb_acl_set_thread_asserted(DISLMDB_env *env, const char *principal);
+
+typedef enum {
+    DISLMDB_ACL_THREAD_UNSET = 0,
+    DISLMDB_ACL_THREAD_ANONYMOUS,
+    DISLMDB_ACL_THREAD_PRINCIPAL,
+} dislmdb_acl_thread_kind;
+
+/** Exact TLS principal state, for save/restore around nested authorization. */
+typedef struct {
+    dislmdb_acl_thread_kind kind;
+    char principal[DISLMDB_ACL_PRINCIPAL_MAX + 1];
+} dislmdb_acl_thread_state;
+
+void dislmdb_acl_thread_save(dislmdb_acl_thread_state *st);
+/** Restore @p st; on failure the thread is left anonymous (fail closed). */
+int dislmdb_acl_thread_restore(DISLMDB_env *env, const dislmdb_acl_thread_state *st);
+
 /** Require @p need bits when enable_acl; no-op success when ACL off. */
 int dislmdb_acl_require(DISLMDB_env *env, unsigned int need);
 
