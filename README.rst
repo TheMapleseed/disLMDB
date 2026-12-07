@@ -364,8 +364,10 @@ Python (>= 3.9)
 Requirements
 ------------
 
-- C23 compiler (GCC 13+ or Clang 16+)
-- Vendored Mbed TLS (``third_party/mbedtls``) for mTLS 1.3
+- Clang 16+ (C23). **Clang only**: the Makefile and CMake both reject GCC and
+  other compilers
+- Vendored Mbed TLS 3.6.8 LTS (``third_party/mbedtls``) for mTLS 1.3 and QUIC
+  crypto; built automatically, nothing to install
 - OpenSSL *libcrypto* (non-Apple) or Apple CommonCrypto
 - ``uuid`` on Linux; POSIX OS
 - Optional: Rust toolchain (edition 2024) for ``make rust-bindings``
@@ -394,6 +396,33 @@ Build & test
    make ts-bindings     # soft-skip if node >= 26 absent
    make py-bindings     # soft-skip if python3 absent
    make pc              # build/dislmdb.pc
+
+Install & consume
+~~~~~~~~~~~~~~~~~
+
+.. code-block:: bash
+
+   make install PREFIX=/usr/local      # DESTDIR=… honoured for staging
+   make check-install                  # stage install + compile a pkg-config consumer
+   make uninstall PREFIX=/usr/local
+
+   # Consumers
+   PKG_CONFIG_PATH=/usr/local/lib/pkgconfig \
+     clang app.c $(pkg-config --cflags --libs dislmdb)
+
+``make install`` puts headers in ``$PREFIX/include/dislmdb/`` (``dislmdb.h`` and
+``lmdb.h`` together), the library in ``$PREFIX/lib/`` (versioned soname on
+Linux; install name set and ad-hoc signed on macOS), ``dislmdb.pc`` in
+``$PREFIX/lib/pkgconfig/`` and ``dislmdb_admin`` in ``$PREFIX/bin/``.
+
+CMake (optional; same Clang-only rule):
+
+.. code-block:: bash
+
+   cmake -S . -B build-cmake -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release
+   cmake --build build-cmake -j
+   cmake --install build-cmake --prefix /usr/local
+   # consumer: find_package(DisLMDB) / target_link_libraries(app DisLMDB::dislmdb)
 
 .. list-table::
    :header-rows: 1

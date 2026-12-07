@@ -138,7 +138,9 @@ target_include_directories(dislmdb_mbedtls
 target_compile_definitions(dislmdb_mbedtls PRIVATE _FILE_OFFSET_BITS=64)
 # Third-party code: do not let our warning policy apply to it.
 target_compile_options(dislmdb_mbedtls PRIVATE -w)
-# Keep the historical target names so the rest of this file is unchanged.
+# Upstream Mbed TLS target names, for subprojects that link by them. Link
+# dislmdb_mbedtls directly here: all three name one archive, and listing it
+# more than once makes Apple ld warn about duplicate libraries.
 add_library(mbedtls ALIAS dislmdb_mbedtls)
 add_library(mbedx509 ALIAS dislmdb_mbedtls)
 add_library(mbedcrypto ALIAS dislmdb_mbedtls)
@@ -189,7 +191,7 @@ set(DISLMDB_SRCS
 add_library(dislmdb SHARED ${DISLMDB_SRCS})
 target_compile_options(dislmdb PRIVATE ${DISLMDB_EXTRA_WARNINGS})
 
-target_link_libraries(dislmdb PRIVATE mbedtls mbedx509 mbedcrypto)
+target_link_libraries(dislmdb PRIVATE dislmdb_mbedtls)
 message(STATUS "mTLS backend: vendored Mbed TLS 1.3 (portable)")
 
 if(DISLMDB_USE_OPENSSL AND OPENSSL_FOUND)
@@ -480,7 +482,7 @@ add_test(NAME unit_raft_membership COMMAND test_raft_membership)
 
 add_executable(test_mtls tests/unit/test_mtls.c src/network/dislmdb_mtls.c)
 target_include_directories(test_mtls PRIVATE ${MBEDTLS_DIR}/include src/network)
-target_link_libraries(test_mtls PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+target_link_libraries(test_mtls PRIVATE dislmdb_mbedtls Threads::Threads)
 add_test(NAME unit_mtls COMMAND test_mtls WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
 add_executable(e2e_runner tests/e2e/e2e_runner.c)

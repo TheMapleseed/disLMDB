@@ -139,6 +139,18 @@ typedef struct dislmdb_quic_conn {
     uint64_t next_pn_out;
     uint64_t crypto_read_offset;
     uint64_t crypto_write_offset;
+    /* RFC 9001 §6 key update (1-RTT). Header protection keys never change. */
+    uint8_t client_app_secret[32]; /**< Current-phase app traffic secrets */
+    uint8_t server_app_secret[32];
+    bool key_phase;                /**< Phase bit used to send and expected inbound */
+    bool ku_have_prev;             /**< Previous-phase keys kept for reordered packets */
+    dislmdb_quic_traffic_keys client_app_prev;
+    dislmdb_quic_traffic_keys server_app_prev;
+    bool ku_have_phase_pn_in;      /**< ku_phase_first_pn_in is valid */
+    uint64_t ku_phase_first_pn_in; /**< Lowest PN opened in the current phase */
+    bool ku_peer_confirmed;        /**< Peer has sent in the current phase */
+    uint64_t ku_sent_in_phase;     /**< Packets sealed under the current keys */
+    uint64_t ku_update_after;      /**< Initiate an update after this many; 0 = default */
 } dislmdb_quic_conn;
 
 bool dislmdb_quic_stack_ready(void);
@@ -485,6 +497,40 @@ int dislmdb_quic_open_one_rtt_packet_ex(const dislmdb_quic_conn *conn,
                                         uint64_t largest_pn, uint64_t *pn_out,
                                         uint8_t *crypto_out, size_t crypto_cap,
                                         size_t *crypto_len);
+
+/**
+ * AES-128-GCM confidentiality limit (RFC 9001 §6.6): packets per key. A
+ * connection that cannot update its keys before this stops sending.
+ */
+#define DISLMDB_QUIC_AEAD_CONFIDENTIALITY_LIMIT (UINT64_C(1) << 23)
+/** Default point at which a sender initiates a key update. */
+#define DISLMDB_QUIC_KEY_UPDATE_AFTER (UINT64_C(1) << 22)
+
+/**
+ * @brief Move both directions to the next key phase (RFC 9001 §6.1).
+ * Previous keys are kept for reordered packets. Refused (-1) until the peer
+ * has sent in the current phase, i.e. has seen the last update.
+ */
+int dislmdb_quic_key_update(dislmdb_quic_conn *conn);
+
+/**
+ * @brief Seal the next 1-RTT packet, numbering it and updating keys when due.
+ * Returns -1 rather than exceed the confidentiality limit on one key.
+ */
+int dislmdb_quic_seal_one_rtt_packet(dislmdb_quic_conn *conn, bool from_client,
+                                     const uint8_t *crypto, size_t crypto_len,
+                                     uint8_t *out, size_t out_cap, size_t *out_len);
+
+/**
+ * @brief As dislmdb_quic_open_one_rtt_packet_ex(), following the key phase:
+ * old-phase packets open with the previous keys, and the peer's first packet
+ * in the next phase rotates this connection's keys too.
+ */
+int dislmdb_quic_open_one_rtt_packet_ku(dislmdb_quic_conn *conn, bool from_client,
+                                        const uint8_t *pkt, size_t pkt_len,
+                                        bool have_largest, uint64_t largest_pn,
+                                        uint64_t *pn_out, uint8_t *crypto_out,
+                                        size_t crypto_cap, size_t *crypto_len);
 
 #ifdef __cplusplus
 }

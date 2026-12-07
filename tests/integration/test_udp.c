@@ -166,14 +166,22 @@ int main(void)
     EXPECT_EQ_INT(&ctx, "stats", dislmdb_network_get_stats(a, &st), 0);
     EXPECT_TRUE(&ctx, "dqgm_rx", st.dqgm_packets_rx > 0);
 
+    /* Counters are live (heartbeats keep flowing): metrics must lie between
+     * two stats snapshots taken around it. */
     DISLMDB_metrics m;
+    DISLMDB_network_stats st2;
     EXPECT_EQ_INT(&ctx, "metrics", dislmdb_get_metrics(a, &m), 0);
-    EXPECT_TRUE(&ctx, "metrics_dqgm_mirror", m.dqgm_packets_rx == st.dqgm_packets_rx);
-    EXPECT_EQ_INT(&ctx, "metrics_dqgm_mismatch", (int)m.dqgm_cid_mismatch,
-                  (int)st.dqgm_cid_mismatch);
+    EXPECT_EQ_INT(&ctx, "stats2", dislmdb_network_get_stats(a, &st2), 0);
+    EXPECT_TRUE(&ctx, "metrics_dqgm_mirror",
+                m.dqgm_packets_rx >= st.dqgm_packets_rx &&
+                    m.dqgm_packets_rx <= st2.dqgm_packets_rx);
+    EXPECT_TRUE(&ctx, "metrics_dqgm_mismatch",
+                m.dqgm_cid_mismatch >= st.dqgm_cid_mismatch &&
+                    m.dqgm_cid_mismatch <= st2.dqgm_cid_mismatch);
     EXPECT_TRUE(&ctx, "dqgm_ack_rx", st.dqgm_ack_rx > 0);
     EXPECT_TRUE(&ctx, "dqgm_ack_advance", st.dqgm_ack_advance > 0);
-    EXPECT_TRUE(&ctx, "metrics_ack_mirror", m.dqgm_ack_rx == st.dqgm_ack_rx);
+    EXPECT_TRUE(&ctx, "metrics_ack_mirror",
+                m.dqgm_ack_rx >= st.dqgm_ack_rx && m.dqgm_ack_rx <= st2.dqgm_ack_rx);
 
     /* Peer restart: B process dies and returns on same path/port; A must
      * re-engage (UDP revive / HELLO / DQGM CID rebind) and replicate again. */

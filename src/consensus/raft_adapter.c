@@ -9,6 +9,7 @@
 #include "raft_adapter.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -60,6 +61,9 @@ typedef struct {
     pthread_cond_t applied_cv;
     uint64_t applied_seq;
     uint8_t applied_ring[RAFT_APPLIED_RING][DISLMDB_SHA256_DIGEST_LENGTH];
+    /* SYN3 request ids: random per process, seq unique within it. */
+    uint64_t fwd_session;
+    _Atomic uint64_t fwd_seq;
 } raft_adapter_ctx;
 
 static void raft_queue_clear(raft_queue *q)
@@ -152,12 +156,29 @@ static void *raft_sync_main(void *arg)
                 const uint8_t *oplog = NULL;
                 size_t olen = 0;
                 bool owned = false;
-                int urc = dislmdb_sync_unwrap_authorize(env, it->sender_id,
-                                                       it->payload, it->payload_size,
-                                                       &oplog, &olen, &owned);
+                dislmdb_sync_request_id rid;
+                int urc = dislmdb_sync_unwrap_authorize_ex(env, it->sender_id,
+                                                          it->payload, it->payload_size,
+                                                          &oplog, &olen, &owned, &rid);
                 if (urc == DISLMDB_SUCCESS && oplog && olen > 0) {
-                    (void)raft_propose(actx->node, oplog, olen,
-                                       env->config.consensus.timeout_ms);
+                    if (!rid.tagged) {
+                        (void)raft_propose(actx->node, oplog, olen,
+                                           env->config.consensus.timeout_ms);
+                    } else if (rid.term <= raft_term(actx->node)) {
+                        /*
+                         * A sender already in a later term knows this node was
+                         * deposed; anything proposed here could never commit.
+                         */
+                        uint8_t *entry = NULL;
+                        size_t entry_len = 0;
+                        if (dislmdb_rqid_encode(rid.origin, rid.session, rid.seq,
+                                                oplog, olen, &entry,
+                                                &entry_len) == DISLMDB_SUCCESS) {
+                            (void)raft_propose(actx->node, entry, entry_len,
+                                               env->config.consensus.timeout_ms);
+                            free(entry);
+                        }
+                    }
                 }
                 if (owned) {
                     free((void *)oplog);
@@ -310,15 +331,26 @@ static void raft_outbound(const RaftMessage *msg, void *user_data)
 
 static void raft_apply(uint64_t index, const uint8_t *data, size_t len, void *user_data)
 {
-    (void)index;
     DISLMDB_env *env = user_data;
     if (!env || !data || len == 0) {
         return;
     }
-    (void)dislmdb_pbft_apply_transaction(env, data, len);
+    int rc;
+    if (len >= 4 && dislmdb_read_u32(data) == DISLMDB_RQID_MAGIC) {
+        rc = dislmdb_apply_rqid_payload(env, data, len, index);
+        if (rc == DISLMDB_SUCCESS) {
+            env->consensus_commits++;
+            (void)dislmdb_persist_save(env);
+        }
+    } else {
+        rc = dislmdb_pbft_apply_transaction(env, data, len);
+    }
     raft_adapter_ctx *actx = env->consensus_context;
     if (actx) {
-        raft_record_applied(actx, data, len);
+        /* A forwarder may report success only for a write that actually landed. */
+        if (rc == DISLMDB_SUCCESS) {
+            raft_record_applied(actx, data, len);
+        }
         env->pbft_state.sequence = (uint32_t)raft_commit_index(actx->node);
     }
 }
@@ -451,6 +483,16 @@ int dislmdb_raft_init(DISLMDB_env *env)
         }
         free(actx);
         return DISLMDB_ERR_THREAD_ERROR;
+    }
+    {
+        uint8_t sb[8];
+        if (dislmdb_crypto_random_bytes(sb, sizeof(sb)) != 0) {
+            raft_ctx_sync_destroy(actx);
+            free(actx);
+            return DISLMDB_ERR_NOT_INITIALIZED;
+        }
+        actx->fwd_session = dislmdb_read_u64(sb);
+        atomic_init(&actx->fwd_seq, 0);
     }
     actx->node = raft_create(&cfg, raft_outbound, raft_apply, env);
     if (!actx->node) {
@@ -587,6 +629,170 @@ void dislmdb_raft_fill_metrics(DISLMDB_env *env, DISLMDB_metrics *metrics)
     metrics->last_committed_seq = metrics->raft_commit_index;
 }
 
+/* Re-send an unconfirmed forward this often even when the leader is unchanged. */
+#define RAFT_FWD_RESEND_MS 1000u
+#define RAFT_FWD_POLL_MS 50u
+
+/*
+ * A forward that timed out has an unknown outcome. A caller retrying the same
+ * oplog bytes from the same thread reuses its request id, so the dedupe table
+ * applies whichever copy commits first and drops the rest.
+ */
+static thread_local struct {
+    bool valid;
+    uint64_t session;
+    uint64_t seq;
+    uint64_t expires_ms;
+    uint8_t oplog_digest[DISLMDB_SHA256_DIGEST_LENGTH];
+} tl_fwd_unconfirmed;
+
+static bool raft_adapter_running(raft_adapter_ctx *actx)
+{
+    pthread_mutex_lock(&actx->inbox_mu);
+    bool running = actx->inbox_running;
+    pthread_mutex_unlock(&actx->inbox_mu);
+    return running;
+}
+
+static int raft_send_syn3(DISLMDB_env *env, const char *leader, uint64_t term,
+                          uint64_t session, uint64_t seq,
+                          const uint8_t *oplog, size_t oplog_len)
+{
+    uint8_t *wrapped = NULL;
+    size_t wrapped_len = 0;
+    int rc = dislmdb_sync_wrap3_oplog(env, term, session, seq, oplog, oplog_len,
+                                      &wrapped, &wrapped_len);
+    if (rc != DISLMDB_SUCCESS) {
+        return rc;
+    }
+    DISLMDB_network_message nm;
+    rc = dislmdb_network_create_message(&nm, DISLMDB_MESSAGE_SYNC_REQUEST, wrapped,
+                                        (uint32_t)wrapped_len, leader);
+    free(wrapped);
+    if (rc != DISLMDB_SUCCESS) {
+        return rc;
+    }
+    strncpy(nm.header.sender_id, env->local_node_id, sizeof(nm.header.sender_id) - 1);
+    rc = dislmdb_network_send(env, &nm, leader, env->config.consensus.timeout_ms);
+    dislmdb_network_free_message(&nm);
+    return rc;
+}
+
+/**
+ * Exactly-once forward of an OPLG to the leader (takes ownership of @p data).
+ * The leader logs it as an RQID entry; this node waits for that entry's digest.
+ * On a leader change (or after RAFT_FWD_RESEND_MS) the same request is sent
+ * again at once: the replicated dedupe table makes every extra copy a no-op.
+ */
+static int raft_forward_exactly_once(DISLMDB_env *env, raft_adapter_ctx *actx,
+                                     uint8_t *data, size_t size)
+{
+    RaftNode *node = actx->node;
+    const uint64_t timeout_ms = env->config.consensus.timeout_ms;
+    uint8_t oplog_digest[DISLMDB_SHA256_DIGEST_LENGTH];
+    if (dislmdb_crypto_sha256(data, size, oplog_digest) != 0) {
+        free(data);
+        return DISLMDB_ERR_CONSENSUS_FAILED;
+    }
+    uint64_t now = dislmdb_get_time_ms();
+    uint64_t seq;
+    if (tl_fwd_unconfirmed.valid && tl_fwd_unconfirmed.session == actx->fwd_session &&
+        now < tl_fwd_unconfirmed.expires_ms &&
+        dislmdb_crypto_secure_eq(tl_fwd_unconfirmed.oplog_digest, oplog_digest,
+                                 sizeof(oplog_digest))) {
+        seq = tl_fwd_unconfirmed.seq;
+    } else {
+        seq = atomic_fetch_add(&actx->fwd_seq, 1) + 1;
+    }
+    tl_fwd_unconfirmed.valid = false;
+
+    uint8_t *entry = NULL;
+    size_t entry_len = 0;
+    int rc = dislmdb_rqid_encode(env->local_node_id, actx->fwd_session, seq, data, size,
+                                 &entry, &entry_len);
+    if (rc != DISLMDB_SUCCESS) {
+        free(data);
+        return rc;
+    }
+    uint8_t digest[DISLMDB_SHA256_DIGEST_LENGTH];
+    if (dislmdb_crypto_sha256(entry, entry_len, digest) != 0) {
+        free(entry);
+        free(data);
+        return DISLMDB_ERR_CONSENSUS_FAILED;
+    }
+    /*
+     * A retry of an earlier unconfirmed copy may already be applied; scan the
+     * whole ring rather than only entries applied from now on.
+     */
+    pthread_mutex_lock(&actx->applied_mu);
+    uint64_t since_seq = actx->applied_seq > RAFT_APPLIED_RING
+                             ? actx->applied_seq - RAFT_APPLIED_RING
+                             : 0;
+    pthread_mutex_unlock(&actx->applied_mu);
+
+    const uint64_t deadline_ms = now + timeout_ms;
+    char sent_to[RAFT_NODE_ID_LEN] = {0};
+    uint64_t sent_at = 0;
+    bool delivered = false;
+    int last = DISLMDB_ERR_NO_LEADER;
+    for (;;) {
+        rc = raft_wait_applied(actx, digest, since_seq, dislmdb_get_time_ms());
+        if (rc == DISLMDB_SUCCESS) {
+            break;
+        }
+        now = dislmdb_get_time_ms();
+        if (now >= deadline_ms || !raft_adapter_running(actx)) {
+            rc = delivered ? DISLMDB_ERR_CONSENSUS_TIMEOUT : last;
+            break;
+        }
+        char leader[RAFT_NODE_ID_LEN];
+        raft_leader_id(node, leader);
+        bool changed = strncmp(leader, sent_to, RAFT_NODE_ID_LEN) != 0;
+        bool stale = delivered && now - sent_at >= RAFT_FWD_RESEND_MS;
+        if (leader[0] != '\0' && (changed || stale || !delivered)) {
+            if (strncmp(leader, env->local_node_id, RAFT_NODE_ID_LEN) == 0) {
+                /* Became leader ourselves: log the same RQID entry directly. */
+                memcpy(sent_to, leader, RAFT_NODE_ID_LEN);
+                sent_at = now;
+                delivered = true;
+                uint64_t remain = deadline_ms - now;
+                (void)raft_propose(node, entry, entry_len, (uint32_t)remain);
+            } else {
+                int src = raft_send_syn3(env, leader, raft_term(node), actx->fwd_session,
+                                         seq, data, size);
+                if (src == DISLMDB_SUCCESS) {
+                    memcpy(sent_to, leader, RAFT_NODE_ID_LEN);
+                    sent_at = now;
+                    delivered = true;
+                } else {
+                    last = src;
+                }
+            }
+        }
+        uint64_t poll_until = dislmdb_get_time_ms() + RAFT_FWD_POLL_MS;
+        rc = raft_wait_applied(actx, digest, since_seq,
+                               poll_until < deadline_ms ? poll_until : deadline_ms);
+        if (rc == DISLMDB_SUCCESS) {
+            break;
+        }
+    }
+    free(entry);
+    if (rc == DISLMDB_ERR_CONSENSUS_TIMEOUT && delivered) {
+        tl_fwd_unconfirmed.valid = true;
+        tl_fwd_unconfirmed.session = actx->fwd_session;
+        tl_fwd_unconfirmed.seq = seq;
+        tl_fwd_unconfirmed.expires_ms = dislmdb_get_time_ms() + 2u * timeout_ms;
+        memcpy(tl_fwd_unconfirmed.oplog_digest, oplog_digest, sizeof(oplog_digest));
+    }
+    free(data);
+    if (rc != DISLMDB_SUCCESS) {
+        return rc;
+    }
+    env->pbft_state.sequence = (uint32_t)raft_commit_index(node);
+    raft_record_commit(env);
+    return DISLMDB_SUCCESS;
+}
+
 static int raft_propose_owned(DISLMDB_env *env, uint8_t *data, size_t size)
 {
     raft_adapter_ctx *actx = env->consensus_context;
@@ -612,6 +818,9 @@ static int raft_propose_owned(DISLMDB_env *env, uint8_t *data, size_t size)
             strncmp(leader, env->local_node_id, RAFT_NODE_ID_LEN) == 0) {
             free(data);
             return DISLMDB_ERR_NO_LEADER;
+        }
+        if (size >= 12 && dislmdb_read_u32(data) == DISLMDB_OPLOG_MAGIC) {
+            return raft_forward_exactly_once(env, actx, data, size);
         }
         /*
          * The leader proposes exactly these oplog bytes (SYN2 unwrap yields

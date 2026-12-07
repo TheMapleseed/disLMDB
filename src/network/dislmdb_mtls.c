@@ -317,15 +317,27 @@ static int handshake_on_fd(dislmdb_mtls_ctx *ctx, int tcp_fd, int endpoint,
         return -1;
     }
 
-    if (endpoint == MBEDTLS_SSL_IS_CLIENT && peer_hostname && peer_hostname[0]) {
-        /* Cluster peers often dial by IP; chain+mTLS auth is authoritative.
-         * Only bind SNI/hostname check for DNS names. */
-        struct in_addr a4;
-        struct in6_addr a6;
-        bool is_ip = (inet_pton(AF_INET, peer_hostname, &a4) == 1) ||
-                     (inet_pton(AF_INET6, peer_hostname, &a6) == 1);
-        if (!is_ip) {
-            (void)mbedtls_ssl_set_hostname(&s->ssl, peer_hostname);
+    if (endpoint == MBEDTLS_SSL_IS_CLIENT) {
+        /*
+         * Cluster peers often dial by IP; chain + mTLS auth is authoritative.
+         * Only bind SNI/hostname check for DNS names. Mbed TLS ≥ 3.6.3 refuses
+         * a verified handshake unless the hostname was set, so the IP / no-name
+         * case opts out of the name check explicitly (NULL), not by omission.
+         */
+        const char *verify_name = NULL;
+        if (peer_hostname && peer_hostname[0]) {
+            struct in_addr a4;
+            struct in6_addr a6;
+            bool is_ip = (inet_pton(AF_INET, peer_hostname, &a4) == 1) ||
+                         (inet_pton(AF_INET6, peer_hostname, &a6) == 1);
+            if (!is_ip) {
+                verify_name = peer_hostname;
+            }
+        }
+        if (mbedtls_ssl_set_hostname(&s->ssl, verify_name) != 0) {
+            s->owns_fd = 0;
+            dislmdb_mtls_session_close(s);
+            return -1;
         }
     }
 

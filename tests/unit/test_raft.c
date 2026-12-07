@@ -117,8 +117,28 @@ int main(void)
         usleep(20 * 1000);
     }
     EXPECT_TRUE(&ctx, "hub_leader", raft_is_leader(H));
+    /* Leader no-op commits on the self-only voter set and reaches the learner. */
+    for (int i = 0; i < 50 && (raft_commit_index(H) < 1 || ae_learner < 1); i++) {
+        usleep(10 * 1000);
+    }
+    EXPECT_TRUE(&ctx, "noop_committed", raft_commit_index(H) >= 1);
+    EXPECT_EQ_INT(&ctx, "noop_not_applied", applied, 0);
+    EXPECT_TRUE(&ctx, "learner_got_noop", ae_learner >= 1);
+    EXPECT_EQ_INT(&ctx, "reserved_noop_rejected",
+                  (int)raft_propose(H, (const uint8_t *)"RNOP\0\0\0\0\0\0\0\1", 12, 100),
+                  (int)RAFT_ERR_INVALID);
+    /* Learner acks the no-op; a caught-up learner must then see no AE at all. */
+    RaftMessage ack;
+    memset(&ack, 0, sizeof(ack));
+    ack.type = RAFT_MSG_APPEND_ENTRIES_REPLY;
+    ack.term = raft_term(H);
+    strncpy(ack.from, "edge-l", sizeof(ack.from) - 1);
+    strncpy(ack.to, "hub", sizeof(ack.to) - 1);
+    ack.success = true;
+    ack.match_index = raft_commit_index(H);
+    EXPECT_EQ_INT(&ctx, "learner_ack", (int)raft_handle_message(H, &ack), (int)RAFT_OK);
     ae_voter = ae_learner = ae_empty_learner = 0;
-    usleep(180 * 1000); /* under one learner cadence — must stay quiet to edge */
+    usleep(450 * 1000); /* > 2 learner cadences — caught-up edge stays quiet */
     EXPECT_EQ_INT(&ctx, "idle_no_learner_ae", ae_learner, 0);
     EXPECT_EQ_INT(&ctx, "no_empty_learner_hb", ae_empty_learner, 0);
 

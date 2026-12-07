@@ -11,6 +11,7 @@
 
 #include "mbedtls/aes.h"
 #include "mbedtls/gcm.h"
+#include "mbedtls/platform_util.h"
 
 #include "dislmdb_crypto.h"
 #include "dislmdb_internal.h"
@@ -1055,7 +1056,8 @@ int dislmdb_quic_build_one_rtt_packet(const dislmdb_quic_conn *conn,
         return -1;
     }
     size_t o = 0;
-    out[o++] = 0x40; /* short, fixed bit, pn_len=1 */
+    /* short, fixed bit, key phase, pn_len=1 */
+    out[o++] = (uint8_t)(0x40u | (conn->key_phase ? 0x04u : 0x00u));
     memcpy(out + o, conn->dcid, conn->dcid_len);
     o += conn->dcid_len;
     size_t pn_offset = o;
@@ -1120,79 +1122,68 @@ static uint64_t quic_decode_pn8(bool have_largest, uint64_t largest_pn,
  */
 #define QUIC_PN_FORWARD_WINDOWS 8u
 
-int dislmdb_quic_open_one_rtt_packet_ex(const dislmdb_quic_conn *conn,
-                                        bool from_client, const uint8_t *pkt,
-                                        size_t pkt_len, bool have_largest,
-                                        uint64_t largest_pn, uint64_t *pn_out,
-                                        uint8_t *crypto_out, size_t crypto_cap,
-                                        size_t *crypto_len)
+/**
+ * Remove short-header protection from @p work (a copy of the packet).
+ * HP keys are the same in every key phase. Sets the header length and the
+ * key phase bit; rejects reserved bits and PN lengths other than one byte.
+ */
+static int quic_short_unprotect(const dislmdb_quic_conn *conn,
+                                const dislmdb_quic_traffic_keys *keys, uint8_t *work,
+                                size_t pkt_len, size_t *hdr_len, bool *phase,
+                                bool check_reserved)
 {
-    /* Inbound short-header DCID is our SCID. */
-    if (!conn || !conn->has_app_keys || !pkt || !pn_out || !crypto_out ||
-        !crypto_len || conn->scid_len == 0 ||
-        pkt_len < 1 + conn->scid_len + 1 + DISLMDB_QUIC_AEAD_TAG_LEN) {
-        return -1;
-    }
-    if ((pkt[0] & 0x80u) != 0) {
-        return -1; /* long header */
-    }
-    if (memcmp(pkt + 1, conn->scid, conn->scid_len) != 0) {
-        return -1;
-    }
-    const dislmdb_quic_traffic_keys *keys =
-        from_client ? &conn->client_app : &conn->server_app;
-
-    uint8_t *work = malloc(pkt_len);
-    if (!work) {
-        return -1;
-    }
-    memcpy(work, pkt, pkt_len);
-
     size_t pn_offset = 1 + conn->scid_len;
     if (pkt_len < pn_offset + 4 + 16) {
-        free(work);
         return -1;
     }
     const uint8_t *sample = work + pn_offset + 4;
     uint8_t mask[5];
     if (dislmdb_quic_hp_mask(keys->hp, sample, mask) != 0) {
-        free(work);
         return -1;
     }
     work[0] ^= (uint8_t)(mask[0] & 0x1fu);
     size_t pn_len = (size_t)((work[0] & 0x03u) + 1u);
     if (pn_len != 1 || pn_offset + pn_len > pkt_len) {
-        free(work);
+        return -1;
+    }
+    /* RFC 9000 §17.3.1: reserved bits must be zero once unprotected. */
+    if (check_reserved && (work[0] & 0x18u) != 0) {
         return -1;
     }
     work[pn_offset] ^= mask[1];
-    size_t hdr_len = pn_offset + pn_len;
-    size_t ct_len = pkt_len - hdr_len;
-    if (ct_len < DISLMDB_QUIC_AEAD_TAG_LEN) {
-        free(work);
+    *hdr_len = pn_offset + pn_len;
+    *phase = (work[0] & 0x04u) != 0;
+    if (pkt_len - *hdr_len < DISLMDB_QUIC_AEAD_TAG_LEN) {
         return -1;
     }
+    return 0;
+}
 
-    uint8_t plain[2048];
-    size_t plain_len = 0;
-    uint64_t pn = quic_decode_pn8(have_largest, largest_pn, work[pn_offset]);
-    bool opened = false;
+/** AEAD-open an unprotected short packet under @p keys, recovering the full PN. */
+static int quic_short_open_with(const dislmdb_quic_traffic_keys *keys,
+                                const uint8_t *work, size_t pkt_len, size_t hdr_len,
+                                bool have_largest, uint64_t largest_pn, uint64_t *pn_out,
+                                uint8_t *plain, size_t plain_cap, size_t *plain_len)
+{
+    uint64_t pn = quic_decode_pn8(have_largest, largest_pn, work[hdr_len - 1]);
     for (uint32_t w = 0; w <= QUIC_PN_FORWARD_WINDOWS; w++) {
         if (pn > DISLMDB_QUIC_PN_MAX) {
             break;
         }
-        if (dislmdb_quic_aead_open(keys, pn, work, hdr_len, work + hdr_len, ct_len,
-                                   plain, sizeof(plain), &plain_len) == 0) {
-            opened = true;
-            break;
+        if (dislmdb_quic_aead_open(keys, pn, work, hdr_len, work + hdr_len,
+                                   pkt_len - hdr_len, plain, plain_cap, plain_len) == 0) {
+            *pn_out = pn;
+            return 0;
         }
         pn += 256u;
     }
-    free(work);
-    if (!opened) {
-        return -1;
-    }
+    return -1;
+}
 
+/** Extract the single offset-0 CRYPTO frame payload of an opened 1-RTT packet. */
+static int quic_short_crypto(const uint8_t *plain, size_t plain_len, uint8_t *crypto_out,
+                             size_t crypto_cap, size_t *crypto_len)
+{
     uint64_t coff = 0;
     const uint8_t *cpay = NULL;
     size_t clen = 0, consumed = 0;
@@ -1207,6 +1198,225 @@ int dislmdb_quic_open_one_rtt_packet_ex(const dislmdb_quic_conn *conn,
         memcpy(crypto_out, cpay, clen);
     }
     *crypto_len = clen;
+    return 0;
+}
+
+static bool quic_short_args_ok(const dislmdb_quic_conn *conn, const uint8_t *pkt,
+                               size_t pkt_len, const uint64_t *pn_out,
+                               const uint8_t *crypto_out, const size_t *crypto_len)
+{
+    /* Inbound short-header DCID is our SCID. */
+    return conn && conn->has_app_keys && pkt && pn_out && crypto_out && crypto_len &&
+           conn->scid_len != 0 &&
+           pkt_len >= 1 + conn->scid_len + 1 + DISLMDB_QUIC_AEAD_TAG_LEN &&
+           (pkt[0] & 0x80u) == 0 && memcmp(pkt + 1, conn->scid, conn->scid_len) == 0;
+}
+
+/** Next-phase traffic keys + secret (RFC 9001 §6.1: "quic ku"; HP unchanged). */
+static int quic_next_phase(const uint8_t secret[32], const dislmdb_quic_traffic_keys *cur,
+                           uint8_t next_secret[32], dislmdb_quic_traffic_keys *next)
+{
+    if (hkdf_expand_label(secret, "quic ku", NULL, 0, next_secret, 32) != 0 ||
+        hkdf_expand_label(next_secret, "quic key", NULL, 0, next->key,
+                          DISLMDB_QUIC_INITIAL_KEY_LEN) != 0 ||
+        hkdf_expand_label(next_secret, "quic iv", NULL, 0, next->iv,
+                          DISLMDB_QUIC_INITIAL_IV_LEN) != 0) {
+        return -1;
+    }
+    memcpy(next->hp, cur->hp, sizeof(next->hp));
+    return 0;
+}
+
+/** Rotate both directions to the next phase; no confirmation check. */
+static int quic_rotate_keys(dislmdb_quic_conn *conn)
+{
+    uint8_t cs[32], ss[32];
+    dislmdb_quic_traffic_keys ck, sk;
+    int rc = -1;
+    if (quic_next_phase(conn->client_app_secret, &conn->client_app, cs, &ck) == 0 &&
+        quic_next_phase(conn->server_app_secret, &conn->server_app, ss, &sk) == 0) {
+        conn->client_app_prev = conn->client_app;
+        conn->server_app_prev = conn->server_app;
+        conn->client_app = ck;
+        conn->server_app = sk;
+        memcpy(conn->client_app_secret, cs, 32);
+        memcpy(conn->server_app_secret, ss, 32);
+        conn->key_phase = !conn->key_phase;
+        conn->ku_have_prev = true;
+        conn->ku_have_phase_pn_in = false;
+        conn->ku_peer_confirmed = false;
+        conn->ku_sent_in_phase = 0;
+        rc = 0;
+    }
+    mbedtls_platform_zeroize(cs, sizeof(cs));
+    mbedtls_platform_zeroize(ss, sizeof(ss));
+    mbedtls_platform_zeroize(&ck, sizeof(ck));
+    mbedtls_platform_zeroize(&sk, sizeof(sk));
+    return rc;
+}
+
+int dislmdb_quic_key_update(dislmdb_quic_conn *conn)
+{
+    /* RFC 9001 §6.1: no new update until the peer has answered the last one. */
+    if (!conn || !conn->has_app_keys || !conn->ku_peer_confirmed) {
+        return -1;
+    }
+    return quic_rotate_keys(conn);
+}
+
+int dislmdb_quic_seal_one_rtt_packet(dislmdb_quic_conn *conn, bool from_client,
+                                     const uint8_t *crypto, size_t crypto_len,
+                                     uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (!conn || !conn->has_app_keys) {
+        return -1;
+    }
+    uint64_t after = conn->ku_update_after ? conn->ku_update_after
+                                           : DISLMDB_QUIC_KEY_UPDATE_AFTER;
+    if (after > DISLMDB_QUIC_AEAD_CONFIDENTIALITY_LIMIT) {
+        after = DISLMDB_QUIC_AEAD_CONFIDENTIALITY_LIMIT;
+    }
+    if (conn->ku_sent_in_phase >= after && conn->ku_peer_confirmed) {
+        if (quic_rotate_keys(conn) != 0) {
+            return -1;
+        }
+    }
+    if (conn->ku_sent_in_phase >= DISLMDB_QUIC_AEAD_CONFIDENTIALITY_LIMIT) {
+        return -1;
+    }
+    uint64_t pn = conn->next_pn_out;
+    if (dislmdb_quic_build_one_rtt_packet(conn, from_client, pn, crypto, crypto_len, out,
+                                          out_cap, out_len) != 0) {
+        return -1;
+    }
+    /* Consumed even if the caller fails to transmit: a PN is never reused. */
+    conn->next_pn_out = pn + 1u;
+    conn->ku_sent_in_phase++;
+    return 0;
+}
+
+int dislmdb_quic_open_one_rtt_packet_ku(dislmdb_quic_conn *conn, bool from_client,
+                                        const uint8_t *pkt, size_t pkt_len,
+                                        bool have_largest, uint64_t largest_pn,
+                                        uint64_t *pn_out, uint8_t *crypto_out,
+                                        size_t crypto_cap, size_t *crypto_len)
+{
+    if (!quic_short_args_ok(conn, pkt, pkt_len, pn_out, crypto_out, crypto_len)) {
+        return -1;
+    }
+    const dislmdb_quic_traffic_keys *cur =
+        from_client ? &conn->client_app : &conn->server_app;
+    uint8_t *work = malloc(pkt_len);
+    if (!work) {
+        return -1;
+    }
+    memcpy(work, pkt, pkt_len);
+    size_t hdr_len = 0;
+    bool phase = false;
+    if (quic_short_unprotect(conn, cur, work, pkt_len, &hdr_len, &phase, true) != 0) {
+        free(work);
+        return -1;
+    }
+
+    uint8_t plain[2048];
+    size_t plain_len = 0;
+    uint64_t pn = 0;
+    int rc = -1;
+    bool rotated = false;
+    if (phase == conn->key_phase) {
+        rc = quic_short_open_with(cur, work, pkt_len, hdr_len, have_largest, largest_pn,
+                                  &pn, plain, sizeof(plain), &plain_len);
+    } else {
+        /*
+         * Other phase: packets sent before the current phase began use the
+         * previous keys; anything newer can only be the peer's next phase.
+         */
+        uint64_t guess = quic_decode_pn8(have_largest, largest_pn, work[hdr_len - 1]);
+        bool older = conn->ku_have_prev &&
+                     (!conn->ku_have_phase_pn_in || guess < conn->ku_phase_first_pn_in);
+        if (older) {
+            const dislmdb_quic_traffic_keys *prev =
+                from_client ? &conn->client_app_prev : &conn->server_app_prev;
+            rc = quic_short_open_with(prev, work, pkt_len, hdr_len, have_largest,
+                                      largest_pn, &pn, plain, sizeof(plain), &plain_len);
+        } else {
+            uint8_t ns[32];
+            dislmdb_quic_traffic_keys nk;
+            const uint8_t *secret =
+                from_client ? conn->client_app_secret : conn->server_app_secret;
+            if (quic_next_phase(secret, cur, ns, &nk) == 0) {
+                rc = quic_short_open_with(&nk, work, pkt_len, hdr_len, have_largest,
+                                          largest_pn, &pn, plain, sizeof(plain),
+                                          &plain_len);
+            }
+            mbedtls_platform_zeroize(ns, sizeof(ns));
+            mbedtls_platform_zeroize(&nk, sizeof(nk));
+            /* Authenticated next-phase packet: the peer updated, so follow it. */
+            if (rc == 0) {
+                if (quic_rotate_keys(conn) != 0) {
+                    rc = -1;
+                } else {
+                    rotated = true;
+                }
+            }
+        }
+    }
+    free(work);
+    if (rc != 0) {
+        mbedtls_platform_zeroize(plain, sizeof(plain));
+        return -1;
+    }
+    if (phase == conn->key_phase || rotated) {
+        if (!conn->ku_have_phase_pn_in || pn < conn->ku_phase_first_pn_in) {
+            conn->ku_phase_first_pn_in = pn;
+            conn->ku_have_phase_pn_in = true;
+        }
+        conn->ku_peer_confirmed = true;
+    }
+    rc = quic_short_crypto(plain, plain_len, crypto_out, crypto_cap, crypto_len);
+    mbedtls_platform_zeroize(plain, sizeof(plain));
+    if (rc != 0) {
+        return -1;
+    }
+    *pn_out = pn;
+    return 0;
+}
+
+int dislmdb_quic_open_one_rtt_packet_ex(const dislmdb_quic_conn *conn,
+                                        bool from_client, const uint8_t *pkt,
+                                        size_t pkt_len, bool have_largest,
+                                        uint64_t largest_pn, uint64_t *pn_out,
+                                        uint8_t *crypto_out, size_t crypto_cap,
+                                        size_t *crypto_len)
+{
+    if (!quic_short_args_ok(conn, pkt, pkt_len, pn_out, crypto_out, crypto_len)) {
+        return -1;
+    }
+    const dislmdb_quic_traffic_keys *keys =
+        from_client ? &conn->client_app : &conn->server_app;
+
+    uint8_t *work = malloc(pkt_len);
+    if (!work) {
+        return -1;
+    }
+    memcpy(work, pkt, pkt_len);
+    size_t hdr_len = 0;
+    bool phase = false;
+    uint8_t plain[2048];
+    size_t plain_len = 0;
+    uint64_t pn = 0;
+    int rc = quic_short_unprotect(conn, keys, work, pkt_len, &hdr_len, &phase, false);
+    if (rc == 0) {
+        rc = quic_short_open_with(keys, work, pkt_len, hdr_len, have_largest, largest_pn,
+                                  &pn, plain, sizeof(plain), &plain_len);
+    }
+    free(work);
+    if (rc != 0) {
+        return -1;
+    }
+    if (quic_short_crypto(plain, plain_len, crypto_out, crypto_cap, crypto_len) != 0) {
+        return -1;
+    }
     *pn_out = pn;
     return 0;
 }

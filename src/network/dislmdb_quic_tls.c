@@ -16,6 +16,7 @@
 #include "mbedtls/ecp.h"
 #include "mbedtls/md.h"
 #include "mbedtls/pk.h"
+#include "mbedtls/platform_util.h"
 #include "mbedtls/x509_crt.h"
 
 #include "dislmdb_crypto.h"
@@ -1477,6 +1478,15 @@ int dislmdb_quic_tls_install_app_keys(dislmdb_quic_conn *conn,
             0) {
         return -1;
     }
+    memcpy(conn->client_app_secret, client_app_sec, 32);
+    memcpy(conn->server_app_secret, server_app_sec, 32);
+    mbedtls_platform_zeroize(client_app_sec, sizeof(client_app_sec));
+    mbedtls_platform_zeroize(server_app_sec, sizeof(server_app_sec));
+    conn->key_phase = false;
+    conn->ku_have_prev = false;
+    conn->ku_have_phase_pn_in = false;
+    conn->ku_peer_confirmed = false;
+    conn->ku_sent_in_phase = 0;
     conn->has_app_keys = true;
     conn->state = DISLMDB_QUIC_HS_APP;
     return 0;

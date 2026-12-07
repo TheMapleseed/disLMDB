@@ -12,6 +12,7 @@
 #include <errno.h>
 
 #define RAFT_CFG_MAGIC 0x52434647u /* 'RCFG' */
+#define RAFT_NOOP_MAGIC 0x524E4F50u /* 'RNOP' */
 #define RAFT_CFG_PHASE_JOINT 1u
 #define RAFT_CFG_PHASE_NEW 2u
 #define RAFT_PEER_INITIAL_CAP 16u
@@ -234,6 +235,20 @@ static uint32_t read_u32(const uint8_t *p)
 static bool is_membership_entry(const uint8_t *data, size_t len)
 {
     return data && len >= 9 && read_u32(data) == RAFT_CFG_MAGIC;
+}
+
+/* Leader no-op: magic + term (big-endian u64). Never reaches the FSM. */
+#define RAFT_NOOP_LEN 12u
+
+static bool is_noop_entry(const uint8_t *data, size_t len)
+{
+    return data && len == RAFT_NOOP_LEN && read_u32(data) == RAFT_NOOP_MAGIC;
+}
+
+/* Entries owned by the Raft core itself; client proposals may not forge them. */
+static bool is_reserved_entry(const uint8_t *data, size_t len)
+{
+    return is_membership_entry(data, len) || is_noop_entry(data, len);
 }
 
 static int encode_membership(uint8_t phase,
@@ -711,8 +726,11 @@ static void apply_committed(RaftNode *n)
             const uint8_t *d = n->log[li].data;
             size_t dl = n->log[li].data_len;
             uint64_t idx = n->log[li].index;
-            /* Membership entries reconfigure the voter set on append; skip app apply. */
-            if (!is_membership_entry(d, dl)) {
+            /*
+             * Membership entries reconfigure the voter set on append and the
+             * leader no-op only commits prior-term entries; neither reaches the FSM.
+             */
+            if (!is_reserved_entry(d, dl)) {
                 /*
                  * Drop n->lock around FSM apply (same pattern as InstallSnapshot
                  * restore). Apply may take env nodes_mutex / LMDB; net thread
@@ -920,6 +938,46 @@ static void broadcast_append(RaftNode *n, bool heartbeat_only, int target)
     }
 }
 
+/**
+ * Caller holds n->lock and has just won the election for current_term.
+ * Appends a current-term no-op (Raft §8) so entries left over from earlier
+ * terms commit without waiting for the next client write, then announces
+ * leadership. A full log skips the no-op; the next proposal commits instead.
+ */
+static void become_leader_locked(RaftNode *n)
+{
+    n->role = RAFT_LEADER;
+    strncpy(n->leader_id, n->cfg.node_id, RAFT_NODE_ID_LEN - 1);
+    const uint64_t first_new = last_log_index(n) + 1;
+    for (uint32_t i = 0; i < n->cfg.peer_count; i++) {
+        n->next_index[i] = first_new;
+        n->match_index[i] = 0;
+    }
+
+    uint8_t *noop = NULL;
+    if (n->log_count < RAFT_MAX_LOG) {
+        noop = malloc(RAFT_NOOP_LEN);
+    }
+    if (noop) {
+        write_u32(noop, RAFT_NOOP_MAGIC);
+        write_u32(noop + 4, (uint32_t)(n->current_term >> 32));
+        write_u32(noop + 8, (uint32_t)(n->current_term & 0xffffffffu));
+        size_t idx = n->log_count;
+        n->log[idx].term = n->current_term;
+        n->log[idx].index = first_new;
+        n->log[idx].data_len = RAFT_NOOP_LEN;
+        n->log[idx].data = noop;
+        n->log_count++;
+        persist_log_append_locked(n, first_new, n->current_term, noop, RAFT_NOOP_LEN);
+        /* Solo / learner-only voter sets commit on self; may drop the lock to apply. */
+        advance_commit(n);
+        if (n->role != RAFT_LEADER) {
+            return;
+        }
+    }
+    broadcast_append(n, noop == NULL, RAFT_AE_ALL);
+}
+
 static void start_election(RaftNode *n)
 {
     if (!n->cfg.enable_voting) {
@@ -939,13 +997,7 @@ static void start_election(RaftNode *n)
 
     if (election_won(n)) {
         /* Solo / already-quorum wins immediately */
-        n->role = RAFT_LEADER;
-        strncpy(n->leader_id, n->cfg.node_id, RAFT_NODE_ID_LEN - 1);
-        for (uint32_t i = 0; i < n->cfg.peer_count; i++) {
-            n->next_index[i] = last_log_index(n) + 1;
-            n->match_index[i] = 0;
-        }
-        broadcast_append(n, true, RAFT_AE_ALL);
+        become_leader_locked(n);
         return;
     }
 
@@ -1383,7 +1435,7 @@ RaftError raft_step_down(RaftNode *node)
 
 RaftError raft_propose(RaftNode *node, const uint8_t *data, size_t len, uint32_t timeout_ms)
 {
-    if (!node || (!data && len > 0)) {
+    if (!node || (!data && len > 0) || is_reserved_entry(data, len)) {
         return RAFT_ERR_INVALID;
     }
     uint8_t *copy = NULL;
@@ -1467,13 +1519,7 @@ static void handle_request_vote_reply(RaftNode *n, const RaftMessage *msg)
             n->votes++;
         }
         if (election_won(n)) {
-            n->role = RAFT_LEADER;
-            strncpy(n->leader_id, n->cfg.node_id, RAFT_NODE_ID_LEN - 1);
-            for (uint32_t i = 0; i < n->cfg.peer_count; i++) {
-                n->next_index[i] = last_log_index(n) + 1;
-                n->match_index[i] = 0;
-            }
-            broadcast_append(n, true, RAFT_AE_ALL);
+            become_leader_locked(n);
         }
     }
 }
@@ -1573,6 +1619,23 @@ static void handle_append_entries(RaftNode *n, const RaftMessage *msg)
     send_msg(n, &reply);
 }
 
+/**
+ * Record a successful ack. A peer cannot hold entries we never had, and a
+ * reordered stale reply must not roll match_index back within the term.
+ * Returns false when the ack claims more log than this leader has.
+ */
+static bool record_peer_match_locked(RaftNode *n, int pi, uint64_t match)
+{
+    if (match > last_log_index(n)) {
+        return false;
+    }
+    if (match > n->match_index[pi]) {
+        n->match_index[pi] = match;
+    }
+    n->next_index[pi] = n->match_index[pi] + 1;
+    return true;
+}
+
 static void handle_append_entries_reply(RaftNode *n, const RaftMessage *msg)
 {
     if (msg->term > n->current_term) {
@@ -1589,8 +1652,9 @@ static void handle_append_entries_reply(RaftNode *n, const RaftMessage *msg)
     int lane = (n->peer_voting && !n->peer_voting[pi]) ? RAFT_AE_LEARNERS
                                                        : RAFT_AE_VOTERS;
     if (msg->success) {
-        n->match_index[pi] = msg->match_index;
-        n->next_index[pi] = msg->match_index + 1;
+        if (!record_peer_match_locked(n, pi, msg->match_index)) {
+            return;
+        }
         advance_commit(n);
         /* Still lagging — push the next batch without waiting for HB timer. */
         if (n->next_index[pi] > 0 && n->next_index[pi] <= last_log_index(n)) {
@@ -1737,8 +1801,9 @@ static void handle_install_snapshot_reply(RaftNode *n, const RaftMessage *msg)
         return;
     }
     if (msg->success) {
-        n->match_index[pi] = msg->match_index;
-        n->next_index[pi] = msg->match_index + 1;
+        if (!record_peer_match_locked(n, pi, msg->match_index)) {
+            return;
+        }
         advance_commit(n);
         int lane = (n->peer_voting && !n->peer_voting[pi]) ? RAFT_AE_LEARNERS
                                                            : RAFT_AE_VOTERS;

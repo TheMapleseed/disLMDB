@@ -200,8 +200,9 @@ $(MBEDTLS_LIBS):
 	@test -d $(MBEDTLS_DIR)/library || { \
 	  echo "error: missing $(MBEDTLS_DIR) — vendor Mbed TLS 3.6+ under third_party/mbedtls"; \
 	  exit 1; }
-	$(MAKE) -C $(MBEDTLS_LIBDIR) CC="$(CC)" CFLAGS="$(MBEDTLS_CFLAGS)" \
-	  WARNING_CFLAGS="$(MBEDTLS_WARNING_CFLAGS)" \
+	$(MAKE) -C $(MBEDTLS_LIBDIR) -f Makefile -f $(CURDIR)/third_party/mbedtls_nogen.mk \
+	  CC="$(CC)" CFLAGS="$(MBEDTLS_CFLAGS)" \
+	  WARNING_CFLAGS="$(MBEDTLS_WARNING_CFLAGS)" GEN_FILES= \
 	  libmbedtls.a libmbedx509.a libmbedcrypto.a
 
 $(OBJDIR)/src/mdb.o $(OBJDIR)/src/midl.o: CPPFLAGS += -w

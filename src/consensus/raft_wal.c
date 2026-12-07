@@ -182,6 +182,11 @@ static void wal_on_log_truncate(uint64_t from_index, void *ud)
 
 static bool fsm_is_internal_name(const char *name, size_t nlen)
 {
+    /* The forward dedupe table is replicated FSM state, not node-local meta. */
+    if (nlen == sizeof(DISLMDB_RQID_DBI) - 1 &&
+        memcmp(name, DISLMDB_RQID_DBI, nlen) == 0) {
+        return false;
+    }
     return nlen >= 2 && name[0] == '_' && name[1] == '_';
 }
 

@@ -489,6 +489,146 @@ int main(void)
                                                       app_msg, sizeof(app_msg) - 1,
                                                       pkt256, sizeof(pkt256),
                                                       &pkt256_len) != 0);
+
+        /* RFC 9001 §6 key update over the same pair (client c2 ↔ server s2). */
+        c2.next_pn_out = 1000;
+        s2.next_pn_out = 1000;
+        uint8_t kpkt[256], old_c[256], old_s[256];
+        size_t kpkt_len = 0, old_c_len = 0, old_s_len = 0;
+        uint64_t kpn = 0;
+        bool c_have = false, s_have = false;
+        uint64_t c_largest = 0, s_largest = 0;
+        EXPECT_TRUE(&ctx, "ku_not_before_confirm", dislmdb_quic_key_update(&c2) != 0);
+        EXPECT_EQ_INT(&ctx, "ku_c_seal0",
+                      dislmdb_quic_seal_one_rtt_packet(&c2, true, app_msg,
+                                                       sizeof(app_msg) - 1, kpkt,
+                                                       sizeof(kpkt), &kpkt_len),
+                      0);
+        EXPECT_EQ_INT(&ctx, "ku_s_open0",
+                      dislmdb_quic_open_one_rtt_packet_ku(&s2, true, kpkt, kpkt_len, s_have,
+                                                          s_largest, &kpn, app_got,
+                                                          sizeof(app_got), &app_got_len),
+                      0);
+        s_have = true;
+        s_largest = kpn;
+        EXPECT_TRUE(&ctx, "ku_s_confirmed", s2.ku_peer_confirmed);
+        /* One phase-0 packet each way held back to arrive after the update. */
+        EXPECT_EQ_INT(&ctx, "ku_c_seal_old",
+                      dislmdb_quic_seal_one_rtt_packet(&c2, true, app_msg,
+                                                       sizeof(app_msg) - 1, old_c,
+                                                       sizeof(old_c), &old_c_len),
+                      0);
+        EXPECT_EQ_INT(&ctx, "ku_s_seal0",
+                      dislmdb_quic_seal_one_rtt_packet(&s2, false, app_msg,
+                                                       sizeof(app_msg) - 1, kpkt,
+                                                       sizeof(kpkt), &kpkt_len),
+                      0);
+        EXPECT_EQ_INT(&ctx, "ku_c_open0",
+                      dislmdb_quic_open_one_rtt_packet_ku(&c2, false, kpkt, kpkt_len, c_have,
+                                                          c_largest, &kpn, app_got,
+                                                          sizeof(app_got), &app_got_len),
+                      0);
+        c_have = true;
+        c_largest = kpn;
+        EXPECT_EQ_INT(&ctx, "ku_s_seal_old",
+                      dislmdb_quic_seal_one_rtt_packet(&s2, false, app_msg,
+                                                       sizeof(app_msg) - 1, old_s,
+                                                       sizeof(old_s), &old_s_len),
+                      0);
+
+        dislmdb_quic_traffic_keys before = c2.client_app;
+        EXPECT_EQ_INT(&ctx, "ku_initiate", dislmdb_quic_key_update(&c2), 0);
+        EXPECT_TRUE(&ctx, "ku_phase1", c2.key_phase);
+        EXPECT_TRUE(&ctx, "ku_new_key", memcmp(before.key, c2.client_app.key, 16) != 0 &&
+                                            memcmp(before.iv, c2.client_app.iv, 12) != 0);
+        EXPECT_TRUE(&ctx, "ku_hp_kept", memcmp(before.hp, c2.client_app.hp, 16) == 0);
+        EXPECT_TRUE(&ctx, "ku_no_double_update", dislmdb_quic_key_update(&c2) != 0);
+
+        /* Server's in-flight phase-0 packet still opens on the updated client. */
+        EXPECT_EQ_INT(&ctx, "ku_c_open_old_phase",
+                      dislmdb_quic_open_one_rtt_packet_ku(&c2, false, old_s, old_s_len,
+                                                          c_have, c_largest, &kpn, app_got,
+                                                          sizeof(app_got), &app_got_len),
+                      0);
+        c_largest = kpn > c_largest ? kpn : c_largest;
+        EXPECT_TRUE(&ctx, "ku_c_old_not_confirm", !c2.ku_peer_confirmed);
+
+        EXPECT_EQ_INT(&ctx, "ku_c_seal1",
+                      dislmdb_quic_seal_one_rtt_packet(&c2, true, app_msg,
+                                                       sizeof(app_msg) - 1, kpkt,
+                                                       sizeof(kpkt), &kpkt_len),
+                      0);
+        EXPECT_EQ_INT(&ctx, "ku_s_follow",
+                      dislmdb_quic_open_one_rtt_packet_ku(&s2, true, kpkt, kpkt_len, s_have,
+                                                          s_largest, &kpn, app_got,
+                                                          sizeof(app_got), &app_got_len),
+                      0);
+        s_largest = kpn;
+        EXPECT_TRUE(&ctx, "ku_s_rotated", s2.key_phase && s2.ku_peer_confirmed);
+        EXPECT_TRUE(&ctx, "ku_s_body", app_got_len == sizeof(app_msg) - 1 &&
+                                           memcmp(app_got, app_msg, app_got_len) == 0);
+        EXPECT_TRUE(&ctx, "ku_keys_agree",
+                    memcmp(s2.client_app.key, c2.client_app.key, 16) == 0 &&
+                        memcmp(s2.server_app.key, c2.server_app.key, 16) == 0);
+        /* Client's reordered phase-0 packet: older than the new phase, prev keys. */
+        EXPECT_EQ_INT(&ctx, "ku_s_open_reordered",
+                      dislmdb_quic_open_one_rtt_packet_ku(&s2, true, old_c, old_c_len,
+                                                          s_have, s_largest, &kpn, app_got,
+                                                          sizeof(app_got), &app_got_len),
+                      0);
+        EXPECT_TRUE(&ctx, "ku_s_stays_phase1", s2.key_phase);
+
+        EXPECT_EQ_INT(&ctx, "ku_s_seal1",
+                      dislmdb_quic_seal_one_rtt_packet(&s2, false, app_msg,
+                                                       sizeof(app_msg) - 1, kpkt,
+                                                       sizeof(kpkt), &kpkt_len),
+                      0);
+        EXPECT_EQ_INT(&ctx, "ku_c_open1",
+                      dislmdb_quic_open_one_rtt_packet_ku(&c2, false, kpkt, kpkt_len, c_have,
+                                                          c_largest, &kpn, app_got,
+                                                          sizeof(app_got), &app_got_len),
+                      0);
+        c_largest = kpn;
+        EXPECT_TRUE(&ctx, "ku_c_confirmed", c2.ku_peer_confirmed);
+
+        /* Automatic update once the per-key budget is spent (ku_c_seal1 + 2 more). */
+        EXPECT_TRUE(&ctx, "ku_budget_counted", c2.ku_sent_in_phase == 1);
+        c2.ku_update_after = 3;
+        for (int i = 0; i < 2; i++) {
+            EXPECT_EQ_INT(&ctx, "ku_budget_seal",
+                          dislmdb_quic_seal_one_rtt_packet(&c2, true, app_msg,
+                                                           sizeof(app_msg) - 1, kpkt,
+                                                           sizeof(kpkt), &kpkt_len),
+                          0);
+            EXPECT_EQ_INT(&ctx, "ku_budget_open",
+                          dislmdb_quic_open_one_rtt_packet_ku(&s2, true, kpkt, kpkt_len,
+                                                              s_have, s_largest, &kpn,
+                                                              app_got, sizeof(app_got),
+                                                              &app_got_len),
+                          0);
+            s_largest = kpn;
+        }
+        EXPECT_TRUE(&ctx, "ku_budget_still_phase1", c2.key_phase);
+        EXPECT_EQ_INT(&ctx, "ku_auto_seal",
+                      dislmdb_quic_seal_one_rtt_packet(&c2, true, app_msg,
+                                                       sizeof(app_msg) - 1, kpkt,
+                                                       sizeof(kpkt), &kpkt_len),
+                      0);
+        EXPECT_TRUE(&ctx, "ku_auto_rotated", !c2.key_phase);
+        EXPECT_EQ_INT(&ctx, "ku_auto_follow",
+                      dislmdb_quic_open_one_rtt_packet_ku(&s2, true, kpkt, kpkt_len, s_have,
+                                                          s_largest, &kpn, app_got,
+                                                          sizeof(app_got), &app_got_len),
+                      0);
+        EXPECT_TRUE(&ctx, "ku_auto_peer_phase", !s2.key_phase);
+
+        /* An unconfirmed connection at the AEAD limit refuses to seal. */
+        c2.ku_peer_confirmed = false;
+        c2.ku_sent_in_phase = DISLMDB_QUIC_AEAD_CONFIDENTIALITY_LIMIT;
+        EXPECT_TRUE(&ctx, "ku_limit_enforced",
+                    dislmdb_quic_seal_one_rtt_packet(&c2, true, app_msg,
+                                                     sizeof(app_msg) - 1, kpkt,
+                                                     sizeof(kpkt), &kpkt_len) != 0);
         dislmdb_quic_conn_reset(&c2);
         dislmdb_quic_conn_reset(&s2);
         dislmdb_quic_tls_identity_destroy(sid);

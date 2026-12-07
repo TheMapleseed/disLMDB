@@ -286,6 +286,39 @@ int dislmdb_sync_unwrap_authorize(DISLMDB_env *env, const char *sender_id,
                                   const uint8_t **oplog_out, size_t *oplog_len,
                                   bool *oplog_owned);
 
+/** Request id carried by SYN3 (tagged == false for SYN2 / legacy frames). */
+typedef struct dislmdb_sync_request_id {
+    bool tagged;
+    uint64_t term;
+    uint64_t session;
+    uint64_t seq;
+    char origin[64];
+} dislmdb_sync_request_id;
+
+/** As dislmdb_sync_unwrap_authorize, also accepting SYN3 and returning its id. */
+int dislmdb_sync_unwrap_authorize_ex(DISLMDB_env *env, const char *sender_id,
+                                     const uint8_t *data, size_t size,
+                                     const uint8_t **oplog_out, size_t *oplog_len,
+                                     bool *oplog_owned, dislmdb_sync_request_id *rid);
+
+/** Wrap OPLG as SYN3 for an exactly-once forward. Caller frees *@p out. */
+int dislmdb_sync_wrap3_oplog(DISLMDB_env *env, uint64_t term, uint64_t session,
+                             uint64_t seq, const uint8_t *oplog, size_t oplog_len,
+                             uint8_t **out, size_t *out_len);
+
+/** Build the RQID log entry both leader and forwarder hash. Caller frees *@p out. */
+int dislmdb_rqid_encode(const char *origin, uint64_t session, uint64_t seq,
+                        const uint8_t *oplog, size_t oplog_len,
+                        uint8_t **out, size_t *out_len);
+
+/**
+ * Apply an RQID entry committed at Raft @p index: the OPLG and its dedupe record
+ * land in one LMDB txn. DISLMDB_SUCCESS when applied now or already applied;
+ * DISLMDB_ERR_OUT_OF_SEQUENCE when the seq fell out of the dedupe window.
+ */
+int dislmdb_apply_rqid_payload(DISLMDB_env *env, const uint8_t *data, size_t size,
+                               uint64_t index);
+
 /** Pack grant table for meta DBI (owns *out). Empty table → len 8 header only. */
 int dislmdb_acl_persist_pack(DISLMDB_env *env, uint8_t **out, size_t *out_len);
 
@@ -380,6 +413,19 @@ struct DISLMDB_txn {
 #define DISLMDB_OPLOG_MAGIC 0x4F504C47u /* OPLG */
 /** SYNC_REQUEST envelope: origin + principal + inner OPLG (ACL-checked at leader). */
 #define DISLMDB_SYNC_WRAP_MAGIC 0x32594E53u /* SYN2 */
+/**
+ * SYN3: SYN2 plus a request id (sender term, session, seq). The leader turns it
+ * into an RQID log entry so a re-forwarded write applies at most once.
+ */
+#define DISLMDB_SYNC_WRAP3_MAGIC 0x33594E53u /* SYN3 */
+/** RQID log entry: magic | origin_len | origin | session u64 | seq u64 | OPLG. */
+#define DISLMDB_RQID_MAGIC 0x44495152u /* RQID */
+/** Replicated dedupe table (FSM state; carried in Raft snapshots). */
+#define DISLMDB_RQID_DBI "__fsm_rqid"
+/** Per-session window of recently applied seqs below the highest seen. */
+#define DISLMDB_RQID_WINDOW 4096u
+/** Sessions idle this many Raft indexes are pruned from the dedupe table. */
+#define DISLMDB_RQID_SESSION_IDLE 1000000u
 #define DISLMDB_SMAP_MAGIC 0x534D4150u  /* SMAP — shard map consensus blob */
 #define DISLMDB_TOPO_MAGIC 0x544F504Fu  /* TOPO — peer topology consensus blob */
 #define DISLMDB_REPL_MAGIC 0x5245504Cu  /* REPL — length-prefixed replica stream */

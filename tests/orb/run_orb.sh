@@ -90,7 +90,7 @@ start_node() {
     run -d --name "${PREFIX}-${id}"
     --network "$NET"
     --hostname "$id"
-    -p "${hap}:19876"
+    -p "127.0.0.1:${hap}:19876"
     -v "${PREFIX}-${id}-data:/data"
     -e "DISLMDB_REGION=${region:-orb-default}"
     -e "DISLMDB_TOPOLOGY_MODE=${topo:-mirror}"

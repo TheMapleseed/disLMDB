@@ -2230,12 +2230,15 @@ static int write_framed(network_context *ctx, int fd,
             if (qs) {
                 uint8_t qpkt[4096];
                 size_t qpkt_len = 0;
-                /* Full PN into the nonce: truncating it here repeats nonces every 256 packets. */
-                uint64_t qpn = qs->conn.next_pn_out++;
+                /* Numbers the packet and rotates keys before the AEAD limit. */
                 bool from_client = !qs->conn.is_server;
-                int qrc = dislmdb_quic_build_one_rtt_packet(
-                    &qs->conn, from_client, qpn, dgram, total, qpkt,
-                    sizeof(qpkt), &qpkt_len);
+                int qrc = dislmdb_quic_seal_one_rtt_packet(
+                    &qs->conn, from_client, dgram, total, qpkt, sizeof(qpkt), &qpkt_len);
+                if (qrc != 0 && qs->conn.ku_sent_in_phase >=
+                                    DISLMDB_QUIC_AEAD_CONFIDENTIALITY_LIMIT) {
+                    /* Key exhausted and the peer never confirmed an update: re-handshake. */
+                    qs->active = false;
+                }
                 pthread_mutex_unlock(&ctx->lock);
                 free(dgram);
                 if (qrc != 0) {
@@ -2930,7 +2933,7 @@ static void *network_thread(void *arg)
                             uint8_t plain[2048];
                             size_t plain_len = 0;
                             bool from_client = qs->conn.is_server;
-                            if (dislmdb_quic_open_one_rtt_packet_ex(
+                            if (dislmdb_quic_open_one_rtt_packet_ku(
                                     &qs->conn, from_client, dgram, (size_t)n,
                                     qs->have_pn_in, qs->largest_pn_in, &qpn,
                                     plain, sizeof(plain), &plain_len) == 0 &&

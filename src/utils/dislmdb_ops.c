@@ -763,10 +763,78 @@ int dislmdb_sync_wrap_oplog(DISLMDB_env *env, const uint8_t *oplog, size_t oplog
     return DISLMDB_SUCCESS;
 }
 
+int dislmdb_sync_wrap3_oplog(DISLMDB_env *env, uint64_t term, uint64_t session,
+                             uint64_t seq, const uint8_t *oplog, size_t oplog_len,
+                             uint8_t **out, size_t *out_len)
+{
+    if (!env || !oplog || oplog_len == 0 || !out || !out_len) {
+        return DISLMDB_ERR_INVALID_PARAMETER;
+    }
+    uint8_t *inner = NULL;
+    size_t inner_len = 0;
+    int rc = dislmdb_sync_wrap_oplog(env, oplog, oplog_len, &inner, &inner_len);
+    if (rc != DISLMDB_SUCCESS) {
+        return rc;
+    }
+    /* SYN3 = SYN3 magic | term | session | seq | (SYN2 body after its magic). */
+    size_t need = 4 + 24 + (inner_len - 4);
+    uint8_t *buf = malloc(need);
+    if (!buf) {
+        free(inner);
+        return DISLMDB_ERR_MEMORY_ERROR;
+    }
+    dislmdb_write_u32(buf, DISLMDB_SYNC_WRAP3_MAGIC);
+    dislmdb_write_u64(buf + 4, term);
+    dislmdb_write_u64(buf + 12, session);
+    dislmdb_write_u64(buf + 20, seq);
+    memcpy(buf + 28, inner + 4, inner_len - 4);
+    free(inner);
+    *out = buf;
+    *out_len = need;
+    return DISLMDB_SUCCESS;
+}
+
+int dislmdb_rqid_encode(const char *origin, uint64_t session, uint64_t seq,
+                        const uint8_t *oplog, size_t oplog_len,
+                        uint8_t **out, size_t *out_len)
+{
+    if (!origin || !oplog || oplog_len == 0 || !out || !out_len) {
+        return DISLMDB_ERR_INVALID_PARAMETER;
+    }
+    size_t olen = strnlen(origin, 64);
+    if (olen == 0 || olen >= 64) {
+        return DISLMDB_ERR_INVALID_PARAMETER;
+    }
+    size_t need = 4 + 1 + olen + 16 + oplog_len;
+    uint8_t *buf = malloc(need);
+    if (!buf) {
+        return DISLMDB_ERR_MEMORY_ERROR;
+    }
+    size_t o = 0;
+    dislmdb_write_u32(buf + o, DISLMDB_RQID_MAGIC); o += 4;
+    buf[o++] = (uint8_t)olen;
+    memcpy(buf + o, origin, olen); o += olen;
+    dislmdb_write_u64(buf + o, session); o += 8;
+    dislmdb_write_u64(buf + o, seq); o += 8;
+    memcpy(buf + o, oplog, oplog_len);
+    *out = buf;
+    *out_len = need;
+    return DISLMDB_SUCCESS;
+}
+
 int dislmdb_sync_unwrap_authorize(DISLMDB_env *env, const char *sender_id,
                                   const uint8_t *data, size_t size,
                                   const uint8_t **oplog_out, size_t *oplog_len,
                                   bool *oplog_owned)
+{
+    return dislmdb_sync_unwrap_authorize_ex(env, sender_id, data, size, oplog_out,
+                                            oplog_len, oplog_owned, NULL);
+}
+
+int dislmdb_sync_unwrap_authorize_ex(DISLMDB_env *env, const char *sender_id,
+                                     const uint8_t *data, size_t size,
+                                     const uint8_t **oplog_out, size_t *oplog_len,
+                                     bool *oplog_owned, dislmdb_sync_request_id *rid)
 {
     if (!env || !data || size < 12 || !oplog_out || !oplog_len || !oplog_owned) {
         return DISLMDB_ERR_INVALID_PARAMETER;
@@ -774,6 +842,9 @@ int dislmdb_sync_unwrap_authorize(DISLMDB_env *env, const char *sender_id,
     *oplog_out = NULL;
     *oplog_len = 0;
     *oplog_owned = false;
+    if (rid) {
+        memset(rid, 0, sizeof(*rid));
+    }
 
     uint32_t magic = dislmdb_read_u32(data);
     if (magic == DISLMDB_OPLOG_MAGIC) {
@@ -785,10 +856,20 @@ int dislmdb_sync_unwrap_authorize(DISLMDB_env *env, const char *sender_id,
         *oplog_len = size;
         return DISLMDB_SUCCESS;
     }
-    if (magic != DISLMDB_SYNC_WRAP_MAGIC || size < 6) {
+    dislmdb_sync_request_id parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    size_t o = 4;
+    if (magic == DISLMDB_SYNC_WRAP3_MAGIC) {
+        if (size < 4 + 24 + 2) {
+            return DISLMDB_ERR_MESSAGE_VALIDATION;
+        }
+        parsed.tagged = true;
+        parsed.term = dislmdb_read_u64(data + o); o += 8;
+        parsed.session = dislmdb_read_u64(data + o); o += 8;
+        parsed.seq = dislmdb_read_u64(data + o); o += 8;
+    } else if (magic != DISLMDB_SYNC_WRAP_MAGIC || size < 6) {
         return DISLMDB_ERR_MESSAGE_VALIDATION;
     }
-    size_t o = 4;
     uint8_t olen = data[o++];
     if ((size_t)o + olen + 1 > size || olen >= 64) {
         return DISLMDB_ERR_MESSAGE_VALIDATION;
@@ -829,10 +910,24 @@ int dislmdb_sync_unwrap_authorize(DISLMDB_env *env, const char *sender_id,
     }
     const uint8_t *oplog = data + o;
     size_t olen_payload = size - o;
+    /* RQID entries are built by the leader only; a peer must not forge one. */
+    if (olen_payload >= 4 && dislmdb_read_u32(oplog) == DISLMDB_RQID_MAGIC) {
+        return DISLMDB_ERR_NOT_AUTHORIZED;
+    }
+    /* SYN3 is dedupe-applied in the OPLG txn, so it may carry nothing else. */
+    if (parsed.tagged &&
+        (olen_payload < 12 || dislmdb_read_u32(oplog) != DISLMDB_OPLOG_MAGIC ||
+         origin[0] == '\0')) {
+        return DISLMDB_ERR_MESSAGE_VALIDATION;
+    }
     int arc = dislmdb_acl_authorize_oplog(env, principal[0] ? principal : NULL,
                                          oplog, olen_payload);
     if (arc != DISLMDB_SUCCESS) {
         return arc;
+    }
+    if (rid) {
+        memcpy(parsed.origin, origin, sizeof(parsed.origin));
+        *rid = parsed;
     }
     *oplog_out = oplog;
     *oplog_len = olen_payload;
@@ -876,12 +971,10 @@ int dislmdb_serialize_pending_ops(const DISLMDB_txn *txn, uint8_t **out, size_t 
     return DISLMDB_SUCCESS;
 }
 
-int dislmdb_apply_oplog_payload(DISLMDB_env *env, const uint8_t *data, size_t size)
+/** Apply every op of an OPLG blob inside @p txn; the caller commits or aborts. */
+static int oplog_apply_in_txn(MDB_txn *txn, const uint8_t *data, size_t size)
 {
-    if (!env || !data || size < 12) {
-        return DISLMDB_ERR_INVALID_PARAMETER;
-    }
-    if (dislmdb_read_u32(data) != DISLMDB_OPLOG_MAGIC) {
+    if (size < 12 || dislmdb_read_u32(data) != DISLMDB_OPLOG_MAGIC) {
         return DISLMDB_ERR_MESSAGE_VALIDATION;
     }
     uint32_t ver = dislmdb_read_u32(data + 4);
@@ -891,40 +984,29 @@ int dislmdb_apply_oplog_payload(DISLMDB_env *env, const uint8_t *data, size_t si
     uint32_t count = dislmdb_read_u32(data + 8);
     size_t o = 12;
 
-    MDB_txn *txn = NULL;
-    int rc = mdb_txn_begin(env->mdb_env, NULL, 0, &txn);
-    if (rc != 0) {
-        return rc;
-    }
-
     for (uint32_t i = 0; i < count; i++) {
         if (o + 4 + 2 > size) {
-            mdb_txn_abort(txn);
             return DISLMDB_ERR_MESSAGE_VALIDATION;
         }
         DISLMDB_OP_TYPE type = (DISLMDB_OP_TYPE)dislmdb_read_u32(data + o); o += 4;
         uint16_t nlen = dislmdb_read_u16(data + o); o += 2;
         if (o + nlen + 4 > size || nlen >= 64) {
-            mdb_txn_abort(txn);
             return DISLMDB_ERR_MESSAGE_VALIDATION;
         }
         char dbname[64];
         memset(dbname, 0, sizeof(dbname));
         memcpy(dbname, data + o, nlen); o += nlen;
         if (dislmdb_dbname_is_reserved(dbname)) {
-            mdb_txn_abort(txn);
             return DISLMDB_ERR_NOT_AUTHORIZED;
         }
         uint32_t klen = dislmdb_read_u32(data + o); o += 4;
         if (o + klen + 4 > size) {
-            mdb_txn_abort(txn);
             return DISLMDB_ERR_MESSAGE_VALIDATION;
         }
         MDB_val key = {.mv_size = klen, .mv_data = (void *)(data + o)};
         o += klen;
         uint32_t vlen = dislmdb_read_u32(data + o); o += 4;
         if (o + vlen + 4 > size) {
-            mdb_txn_abort(txn);
             return DISLMDB_ERR_MESSAGE_VALIDATION;
         }
         MDB_val val = {.mv_size = vlen, .mv_data = (void *)(data + o)};
@@ -932,9 +1014,8 @@ int dislmdb_apply_oplog_payload(DISLMDB_env *env, const uint8_t *data, size_t si
         unsigned int flags = dislmdb_read_u32(data + o); o += 4;
 
         MDB_dbi dbi;
-        rc = mdb_dbi_open(txn, nlen ? dbname : NULL, MDB_CREATE, &dbi);
+        int rc = mdb_dbi_open(txn, nlen ? dbname : NULL, MDB_CREATE, &dbi);
         if (rc != 0) {
-            mdb_txn_abort(txn);
             return rc;
         }
         if (type == DISLMDB_OP_TYPE_PUT) {
@@ -949,9 +1030,179 @@ int dislmdb_apply_oplog_payload(DISLMDB_env *env, const uint8_t *data, size_t si
             continue;
         }
         if (rc != 0 && rc != MDB_NOTFOUND) {
+            return rc;
+        }
+    }
+    return DISLMDB_SUCCESS;
+}
+
+int dislmdb_apply_oplog_payload(DISLMDB_env *env, const uint8_t *data, size_t size)
+{
+    if (!env || !data || size < 12) {
+        return DISLMDB_ERR_INVALID_PARAMETER;
+    }
+    MDB_txn *txn = NULL;
+    int rc = mdb_txn_begin(env->mdb_env, NULL, 0, &txn);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = oplog_apply_in_txn(txn, data, size);
+    if (rc != DISLMDB_SUCCESS) {
+        mdb_txn_abort(txn);
+        return rc;
+    }
+    return mdb_txn_commit(txn);
+}
+
+/* Dedupe record: high seq | last Raft index used | window bitmap (bit d = high - d). */
+#define RQID_REC_BITMAP_BYTES (DISLMDB_RQID_WINDOW / 8u)
+#define RQID_REC_LEN (16u + RQID_REC_BITMAP_BYTES)
+
+static bool rqid_bit_get(const uint8_t *bm, uint64_t d)
+{
+    return (bm[d / 8u] >> (d % 8u)) & 1u;
+}
+
+static void rqid_bit_set(uint8_t *bm, uint64_t d)
+{
+    bm[d / 8u] = (uint8_t)(bm[d / 8u] | (1u << (d % 8u)));
+}
+
+/** Slide the window up by @p shift seqs (bit d moves to d + shift). */
+static void rqid_window_shift(uint8_t *bm, uint64_t shift)
+{
+    uint8_t next[RQID_REC_BITMAP_BYTES];
+    memset(next, 0, sizeof(next));
+    if (shift < DISLMDB_RQID_WINDOW) {
+        for (uint64_t d = 0; d + shift < DISLMDB_RQID_WINDOW; d++) {
+            if (rqid_bit_get(bm, d)) {
+                rqid_bit_set(next, d + shift);
+            }
+        }
+    }
+    memcpy(bm, next, sizeof(next));
+}
+
+/**
+ * Drop other sessions of this origin idle for DISLMDB_RQID_SESSION_IDLE indexes.
+ * Driven by the Raft index only, so every replica prunes identically.
+ */
+static int rqid_prune_origin(MDB_txn *txn, MDB_dbi dbi, const uint8_t *prefix,
+                             size_t prefix_len, uint64_t index)
+{
+    MDB_cursor *cur = NULL;
+    int rc = mdb_cursor_open(txn, dbi, &cur);
+    if (rc != 0) {
+        return rc;
+    }
+    MDB_val k = {.mv_size = prefix_len, .mv_data = (void *)prefix};
+    MDB_val v;
+    rc = mdb_cursor_get(cur, &k, &v, MDB_SET_RANGE);
+    while (rc == 0) {
+        if (k.mv_size != prefix_len + 8 || memcmp(k.mv_data, prefix, prefix_len) != 0) {
+            break;
+        }
+        if (v.mv_size == RQID_REC_LEN) {
+            uint64_t last = dislmdb_read_u64((const uint8_t *)v.mv_data + 8);
+            if (index > last && index - last > DISLMDB_RQID_SESSION_IDLE) {
+                rc = mdb_cursor_del(cur, 0);
+                if (rc != 0) {
+                    break;
+                }
+                /* After cursor_del, MDB_NEXT yields the entry now in the deleted slot. */
+            }
+        }
+        rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT);
+    }
+    mdb_cursor_close(cur);
+    return (rc == MDB_NOTFOUND || rc == 0) ? 0 : rc;
+}
+
+int dislmdb_apply_rqid_payload(DISLMDB_env *env, const uint8_t *data, size_t size,
+                               uint64_t index)
+{
+    if (!env || !data || size < 4 + 1 + 1 + 16 + 12 ||
+        dislmdb_read_u32(data) != DISLMDB_RQID_MAGIC) {
+        return DISLMDB_ERR_MESSAGE_VALIDATION;
+    }
+    size_t o = 4;
+    uint8_t olen = data[o++];
+    if (olen == 0 || olen >= 64 || o + olen + 16 + 12 > size) {
+        return DISLMDB_ERR_MESSAGE_VALIDATION;
+    }
+    /* Key: origin_len | origin | session — the length byte keeps prefixes unique. */
+    uint8_t key_buf[1 + 63 + 8];
+    key_buf[0] = olen;
+    memcpy(key_buf + 1, data + o, olen);
+    o += olen;
+    memcpy(key_buf + 1 + olen, data + o, 8);
+    o += 8;
+    const uint64_t seq = dislmdb_read_u64(data + o);
+    o += 8;
+    const uint8_t *oplog = data + o;
+    const size_t oplog_len = size - o;
+    const size_t key_len = 1u + olen + 8u;
+
+    MDB_txn *txn = NULL;
+    int rc = mdb_txn_begin(env->mdb_env, NULL, 0, &txn);
+    if (rc != 0) {
+        return rc;
+    }
+    MDB_dbi dbi;
+    rc = mdb_dbi_open(txn, DISLMDB_RQID_DBI, MDB_CREATE, &dbi);
+    if (rc != 0) {
+        mdb_txn_abort(txn);
+        return rc;
+    }
+    uint8_t rec[RQID_REC_LEN];
+    memset(rec, 0, sizeof(rec));
+    MDB_val k = {.mv_size = key_len, .mv_data = key_buf};
+    MDB_val cur_v;
+    rc = mdb_get(txn, dbi, &k, &cur_v);
+    if (rc == MDB_NOTFOUND) {
+        rc = rqid_prune_origin(txn, dbi, key_buf, 1u + olen, index);
+        if (rc != 0) {
             mdb_txn_abort(txn);
             return rc;
         }
+        dislmdb_write_u64(rec, seq);
+        rqid_bit_set(rec + 16, 0);
+    } else if (rc == 0 && cur_v.mv_size == RQID_REC_LEN) {
+        memcpy(rec, cur_v.mv_data, RQID_REC_LEN);
+        uint64_t high = dislmdb_read_u64(rec);
+        if (seq > high) {
+            rqid_window_shift(rec + 16, seq - high);
+            dislmdb_write_u64(rec, seq);
+            rqid_bit_set(rec + 16, 0);
+        } else {
+            uint64_t d = high - seq;
+            if (d >= DISLMDB_RQID_WINDOW) {
+                /* Cannot tell a late original from a replay: refuse both. */
+                mdb_txn_abort(txn);
+                return DISLMDB_ERR_OUT_OF_SEQUENCE;
+            }
+            if (rqid_bit_get(rec + 16, d)) {
+                mdb_txn_abort(txn);
+                return DISLMDB_SUCCESS; /* already applied once */
+            }
+            rqid_bit_set(rec + 16, d);
+        }
+    } else {
+        mdb_txn_abort(txn);
+        return rc != 0 ? rc : DISLMDB_ERR_DATA_CORRUPTION;
+    }
+    dislmdb_write_u64(rec + 8, index);
+
+    rc = oplog_apply_in_txn(txn, oplog, oplog_len);
+    if (rc != DISLMDB_SUCCESS) {
+        mdb_txn_abort(txn);
+        return rc;
+    }
+    MDB_val v = {.mv_size = sizeof(rec), .mv_data = rec};
+    rc = mdb_put(txn, dbi, &k, &v, 0);
+    if (rc != 0) {
+        mdb_txn_abort(txn);
+        return rc;
     }
     return mdb_txn_commit(txn);
 }

@@ -157,6 +157,163 @@ static void check_remote_principal(test_ctx_t *ctx, DISLMDB_env *env)
     EXPECT_EQ_INT(ctx, "syn2_keeps_local", try_put(env, "after_syn2", "v"), 0);
 }
 
+/* OPLG v1 with one PUT kv/<key>=<val>; returns length written (cap ≥ 64 + lens). */
+static size_t build_put_kv(uint8_t *out, const char *key, const char *val)
+{
+    size_t klen = strlen(key);
+    size_t vlen = strlen(val);
+    size_t o = 0;
+    dislmdb_write_u32(out + o, DISLMDB_OPLOG_MAGIC); o += 4;
+    dislmdb_write_u32(out + o, 1); o += 4;
+    dislmdb_write_u32(out + o, 1); o += 4;
+    dislmdb_write_u32(out + o, (uint32_t)DISLMDB_OP_TYPE_PUT); o += 4;
+    dislmdb_write_u16(out + o, 2); o += 2;
+    memcpy(out + o, "kv", 2); o += 2;
+    dislmdb_write_u32(out + o, (uint32_t)klen); o += 4;
+    memcpy(out + o, key, klen); o += klen;
+    dislmdb_write_u32(out + o, (uint32_t)vlen); o += 4;
+    memcpy(out + o, val, vlen); o += vlen;
+    dislmdb_write_u32(out + o, 0); o += 4;
+    return o;
+}
+
+/* Encode + apply one RQID entry carrying PUT kv/<key>=<val>. */
+static int apply_rqid(DISLMDB_env *env, uint64_t session, uint64_t seq,
+                      const char *key, const char *val, uint64_t index)
+{
+    uint8_t oplog[128];
+    size_t oplog_len = build_put_kv(oplog, key, val);
+    uint8_t *entry = NULL;
+    size_t entry_len = 0;
+    int rc = dislmdb_rqid_encode("peer-x", session, seq, oplog, oplog_len, &entry,
+                                 &entry_len);
+    if (rc != DISLMDB_SUCCESS) {
+        return rc;
+    }
+    rc = dislmdb_apply_rqid_payload(env, entry, entry_len, index);
+    free(entry);
+    return rc;
+}
+
+static bool kv_is(DISLMDB_env *env, const char *key, const char *want)
+{
+    char got[32];
+    return try_get(env, key, got, sizeof(got)) == 0 && strcmp(got, want) == 0;
+}
+
+/*
+ * Exactly-once forwards: an RQID entry applies once per (origin, session, seq),
+ * whatever order or how many times copies commit; SYN3 carries the id intact.
+ */
+static void check_forward_dedupe(test_ctx_t *ctx, DISLMDB_env *env)
+{
+    EXPECT_EQ_INT(ctx, "dd_as_alice", dislmdb_acl_set_principal(env, "alice"), 0);
+    /* Delegations so the SYN2/SYN3 checks below reach the new guards, not the ACL. */
+    EXPECT_EQ_INT(ctx, "dd_delegate_self",
+                  dislmdb_acl_grant_delegate(env, env->local_node_id, "alice"), 0);
+    EXPECT_EQ_INT(ctx, "dd_delegate_peer", dislmdb_acl_grant_delegate(env, "peer-x", "alice"),
+                  0);
+
+    EXPECT_EQ_INT(ctx, "dd_first", apply_rqid(env, 7, 1, "dd1", "a", 100), 0);
+    EXPECT_TRUE(ctx, "dd_first_landed", kv_is(env, "dd1", "a"));
+    EXPECT_EQ_INT(ctx, "dd_overwrite", try_put(env, "dd1", "b"), 0);
+    EXPECT_EQ_INT(ctx, "dd_replay_ok", apply_rqid(env, 7, 1, "dd1", "a", 101), 0);
+    EXPECT_TRUE(ctx, "dd_replay_skipped", kv_is(env, "dd1", "b"));
+
+    /* Concurrent forwards may commit out of seq order; both still land once. */
+    EXPECT_EQ_INT(ctx, "dd_seq3", apply_rqid(env, 7, 3, "dd3", "c", 102), 0);
+    EXPECT_EQ_INT(ctx, "dd_seq2_late", apply_rqid(env, 7, 2, "dd2", "x", 103), 0);
+    EXPECT_TRUE(ctx, "dd_seq2_landed", kv_is(env, "dd2", "x"));
+    EXPECT_EQ_INT(ctx, "dd_overwrite2", try_put(env, "dd2", "y"), 0);
+    EXPECT_EQ_INT(ctx, "dd_seq2_replay", apply_rqid(env, 7, 2, "dd2", "x", 104), 0);
+    EXPECT_TRUE(ctx, "dd_seq2_replay_skipped", kv_is(env, "dd2", "y"));
+
+    /* Beyond the window a late copy can't be told from a replay: refused. */
+    EXPECT_EQ_INT(ctx, "dd_jump",
+                  apply_rqid(env, 7, 3 + DISLMDB_RQID_WINDOW, "ddj", "j", 105), 0);
+    EXPECT_EQ_INT(ctx, "dd_out_of_window", apply_rqid(env, 7, 3, "dd3", "z", 106),
+                  DISLMDB_ERR_OUT_OF_SEQUENCE);
+    EXPECT_TRUE(ctx, "dd_out_of_window_untouched", kv_is(env, "dd3", "c"));
+
+    /* Sessions are independent; idle ones are pruned by Raft index only. */
+    EXPECT_EQ_INT(ctx, "dd_other_session", apply_rqid(env, 8, 1, "dd8", "s", 107), 0);
+    EXPECT_TRUE(ctx, "dd_other_session_landed", kv_is(env, "dd8", "s"));
+    uint64_t later = 107 + DISLMDB_RQID_SESSION_IDLE + 1;
+    EXPECT_EQ_INT(ctx, "dd_new_session_prunes", apply_rqid(env, 9, 1, "dd9", "n", later),
+                  0);
+    EXPECT_EQ_INT(ctx, "dd_overwrite3", try_put(env, "dd1", "b"), 0);
+    EXPECT_EQ_INT(ctx, "dd_pruned_session_fresh",
+                  apply_rqid(env, 7, 1, "dd1", "a", later + 1), 0);
+    EXPECT_TRUE(ctx, "dd_pruned_session_reapplied", kv_is(env, "dd1", "a"));
+
+    /* SYN3 round-trips term / session / seq / origin through the leader unwrap. */
+    uint8_t oplog[128];
+    size_t oplog_len = build_put_kv(oplog, "s3", "v");
+    uint8_t *syn3 = NULL;
+    size_t syn3_len = 0;
+    EXPECT_EQ_INT(ctx, "syn3_wrap",
+                  dislmdb_sync_wrap3_oplog(env, 5, 0xABCDu, 42, oplog, oplog_len, &syn3,
+                                           &syn3_len),
+                  0);
+    const uint8_t *inner = NULL;
+    size_t inner_len = 0;
+    bool owned = false;
+    dislmdb_sync_request_id rid;
+    EXPECT_EQ_INT(ctx, "syn3_unwrap",
+                  dislmdb_sync_unwrap_authorize_ex(env, env->local_node_id, syn3, syn3_len,
+                                                   &inner, &inner_len, &owned, &rid),
+                  0);
+    EXPECT_TRUE(ctx, "syn3_id",
+                rid.tagged && rid.term == 5 && rid.session == 0xABCDu && rid.seq == 42 &&
+                    strcmp(rid.origin, env->local_node_id) == 0);
+    EXPECT_TRUE(ctx, "syn3_inner",
+                inner_len == oplog_len && memcmp(inner, oplog, oplog_len) == 0);
+    EXPECT_EQ_INT(ctx, "syn3_origin_bound",
+                  dislmdb_sync_unwrap_authorize_ex(env, "peer-y", syn3, syn3_len, &inner,
+                                                   &inner_len, &owned, &rid),
+                  DISLMDB_ERR_NOT_AUTHORIZED);
+    free(syn3);
+
+    /* SYN3 may only carry an OPLG (the dedupe is applied in the OPLG txn). */
+    uint8_t smap[16];
+    memset(smap, 0, sizeof(smap));
+    dislmdb_write_u32(smap, DISLMDB_SMAP_MAGIC);
+    EXPECT_EQ_INT(ctx, "syn3_wrap_smap",
+                  dislmdb_sync_wrap3_oplog(env, 5, 1, 1, smap, sizeof(smap), &syn3,
+                                           &syn3_len),
+                  0);
+    EXPECT_EQ_INT(ctx, "syn3_non_oplog_rejected",
+                  dislmdb_sync_unwrap_authorize_ex(env, env->local_node_id, syn3, syn3_len,
+                                                   &inner, &inner_len, &owned, &rid),
+                  DISLMDB_ERR_MESSAGE_VALIDATION);
+    free(syn3);
+
+    /* A peer must not smuggle a leader-built RQID entry (forged origin) in SYN2. */
+    uint8_t *entry = NULL;
+    size_t entry_len = 0;
+    EXPECT_EQ_INT(ctx, "rqid_encode",
+                  dislmdb_rqid_encode("victim", 1, 1, oplog, oplog_len, &entry, &entry_len),
+                  0);
+    uint8_t wrapped[256];
+    size_t wlen = build_syn2(wrapped, "peer-x", "alice", entry, entry_len);
+    EXPECT_EQ_INT(ctx, "syn2_rqid_forgery_rejected",
+                  dislmdb_sync_unwrap_authorize(env, "peer-x", wrapped, wlen, &inner,
+                                                &inner_len, &owned),
+                  DISLMDB_ERR_NOT_AUTHORIZED);
+    /* Control: the same delegated SYN2 frame with a plain OPLG is accepted. */
+    wlen = build_syn2(wrapped, "peer-x", "alice", oplog, oplog_len);
+    EXPECT_EQ_INT(ctx, "syn2_delegated_oplog_ok",
+                  dislmdb_sync_unwrap_authorize(env, "peer-x", wrapped, wlen, &inner,
+                                                &inner_len, &owned),
+                  0);
+    free(entry);
+
+    EXPECT_EQ_INT(ctx, "dd_undelegate_self",
+                  dislmdb_acl_revoke_delegate(env, env->local_node_id, "alice"), 0);
+    EXPECT_EQ_INT(ctx, "dd_undelegate_peer",
+                  dislmdb_acl_revoke_delegate(env, "peer-x", "alice"), 0);
+}
+
 int main(void)
 {
     test_ctx_t ctx;
@@ -392,6 +549,7 @@ int main(void)
                   DISLMDB_ERR_NOT_AUTHORIZED);
 
     check_remote_principal(&ctx, env);
+    check_forward_dedupe(&ctx, env);
 
     dislmdb_env_close(env);
     rm_rf(DBPATH);
