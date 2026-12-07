@@ -521,6 +521,7 @@ endif() # DISLMDB_BUILD_TESTS
 find_package(Doxygen)
 if(DOXYGEN_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile.in)
     set(DOXYGEN_CONFIG_FILE ${CMAKE_CURRENT_BINARY_DIR}/Doxyfile)
+    set(DOXYGEN_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/doxygen)
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile.in ${DOXYGEN_CONFIG_FILE} @ONLY)
     add_custom_target(docs
         ${DOXYGEN_EXECUTABLE} ${DOXYGEN_CONFIG_FILE}

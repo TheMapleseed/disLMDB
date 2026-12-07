@@ -2,5 +2,13 @@ build/
 .git/
 .cursor/
 **/*.o
+# Host-built archives/libraries are the wrong architecture inside the image and
+# would be mistaken for up-to-date build products.
+**/*.a
+**/*.so
+**/*.dylib
 **/node_modules/
 agent-transcripts/
+dbg_*/
+it_*/
+*.mdb

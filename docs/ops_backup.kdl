@@ -1,0 +1,91 @@
+// DisLMDB backup / restore / admin ops playbook (Phase K).
+// Documents current durable surfaces — no new daemon required.
+
+backup {
+    // Stop writers or call checkpoint so meta + Raft snap are coherent.
+    prep [
+        "dislmdb_checkpoint(env)  // Raft: snap + WAL compact when enabled"
+        "dislmdb_force_sync(env)   // LMDB env sync + persist_save"
+    ]
+
+    // On-disk layout under config.path (typical):
+    files {
+        data_mdb "data.mdb"           // LMDB user + named DBIs + meta + raft DBI pages
+        lock_mdb "lock.mdb"           // LMDB lockfile — do not copy from a live writer
+        note "Copy only after process stop OR after checkpoint+force_sync with no concurrent writers"
+    }
+
+    // What a filesystem copy of path/ restores:
+    restores {
+        user_kv true
+        named_dbis true
+        meta "view/seq/replicas/shard_map/region/peer_topo/acl_grants when persist_state"
+        raft_wal "__dislmdb_raft__ inside data.mdb when Raft + persist_state"
+        network_outbox false          // RAM — rebuilt
+        dqgm_counters false
+    }
+
+    cold_copy {
+        steps [
+            "1. Quiesce: no client writes (or take the node out of service)"
+            "2. dislmdb_checkpoint + dislmdb_force_sync"
+            "3. dislmdb_env_close (releases lock.mdb)"
+            "4. Copy entire directory (data.mdb + lock.mdb) to backup media"
+            "5. Verify backup size / checksums offline"
+        ]
+    }
+
+    restore {
+        steps [
+            "1. Stop the node process"
+            "2. Replace path/ with the backup directory (or point config.path at it)"
+            "3. Open with the same cluster key / mTLS material / region secrets"
+            "4. Rejoin mesh (seed_nodes / peers) — membership may need reconfigure if topology drifted"
+            "5. Prefer catching up from a live leader (InstallSnapshot / AE) if this copy is stale"
+        ]
+        warning "Restoring a lone outdated data.mdb into a live quorum can diverge; prefer join-as-empty + catch-up when the cluster is healthy"
+    }
+
+    raft_knobs {
+        persist_state "consensus.persist_state — required for Raft WAL durability"
+        raft_wal_sync_every "1 = fsync each append; 0 = checkpoint/close only (hard-state still syncs)"
+        checkpoint "dislmdb_checkpoint — snapshot FSM + compact log_base"
+    }
+}
+
+admin {
+    // No embedded HTTP scrape (by design). Sidecar pattern:
+    metrics {
+        api ["dislmdb_get_metrics" "dislmdb_format_metrics"]
+        expose "your process / supervisor scrapes Prometheus text"
+    }
+    status {
+        api ["dislmdb_get_leader" "dislmdb_get_node_state" "dislmdb_consensus_get_state"
+             "dislmdb_network_get_stats" "dislmdb_network_get_connected_nodes"]
+    }
+    // Offline / exclusive-lock CLI (make tools → build/bin/dislmdb_admin)
+    cli {
+        binary "dislmdb_admin"
+        source "tools/dislmdb_admin.c"
+        commands ["metrics" "export-metrics" "status" "leader" "checkpoint" "sync"
+                  "cat-metrics"]
+        note "Offline cmds need exclusive LMDB lock; cat-metrics reads a live scrape file"
+    }
+    live_metrics {
+        env "DISLMDB_METRICS_FILE"
+        api "dislmdb_export_metrics_file"
+        refresh "dislmdb_force_sync / dislmdb_checkpoint auto-export when env set"
+        scrape "dislmdb_admin cat-metrics <file>  // no LMDB lock"
+    }
+    // Orb admin TCP (test-only): tests/orb/node_agent.c + orb_ctl
+    test_admin "make check-orb / orb_ctl — not a production control plane"
+}
+
+soak {
+    // Existing lanes — formal SLOs still TBD (Phase K open item).
+    lanes {
+        check_stress "make check-stress — repeat flake-prone + matrix + churn"
+        check_integration "make check-integration"
+        check_orb "make check-orb"
+    }
+}

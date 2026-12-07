@@ -42,15 +42,17 @@ stage "cmake consumer" "$?"
 make py-bindings go-bindings rust-bindings > /out/bindings.log 2>&1
 stage "bindings (py/go/rust)" "$?" "warnings=$(warns /out/bindings.log)"
 
-cd build || exit 2
-i=1
-while [ "$i" -le "$LOOPS" ]; do
-    for t in test_raft_leader_kill test_raft_fault test_fault_tolerance test_raft_tcp; do
-        timeout 300 "./bin/$t" > "/out/${t}_$i.log" 2>&1
-        stage "$t run$i" "$?" "$(grep '^--- ' "/out/${t}_$i.log")"
-    done
-    i=$((i + 1))
-done
+make check-fault-loop DISLMDB_FAULT_LOOPS="$LOOPS" > /out/fault_loop.log 2>&1
+stage "fault loop (${LOOPS}x)" "$?" "$(tail -1 /out/fault_loop.log)"
+
+if [ "${DISLMDB_VERIFY_FULL:-0}" = "1" ]; then
+    make check-stress > /out/stress.log 2>&1
+    stage "stress" "$?" "$(tail -1 /out/stress.log)"
+    make check-quic-soak > /out/quic_soak.log 2>&1
+    stage "quic soak" "$?" "$(tail -1 /out/quic_soak.log)"
+    make check-slos > /out/slos.log 2>&1
+    stage "slo gate" "$?" "$(tail -1 /out/slos.log)"
+fi
 
 if [ "$fail" -eq 0 ]; then echo "VERIFY PASSED"; else echo "VERIFY FAILED"; fi
 exit "$fail"

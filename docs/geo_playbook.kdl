@@ -1,0 +1,78 @@
+// DisLMDB regional / geo deployment playbook (Phase K).
+// Soft peer uncap exists; this is operator discipline for latency-bound scale.
+
+roles {
+    hub {
+        voting "on"
+        region "one region id, e.g. us-east"
+        voters "small N (3–7 typical) — same DISLMDB_REGION"
+        notes "Campaigns, grants votes, serves local quorum"
+    }
+    leaf {
+        voting "off"              // DISLMDB_VOTING=off or enable_voting=false
+        region "same as hub for local learner AE; or cross-region under mirror/hybrid"
+        notes "Replicates as Raft learner; never campaigns"
+    }
+}
+
+topology_mode {
+    mirror {
+        kv "full replica everywhere"
+        cross_region "Raft learners (AE lane; learner_ae_ms)"
+        writes "LAST_WRITE or REGION_PRIORITY + mirror_primary_region"
+    }
+    shard {
+        kv "writes only on shard owner"
+        cross_region "not in Raft — ownership local + forward RPC"
+        writes "dislmdb_topo_key_writable / auto_forward / topo_forward_*"
+    }
+    hybrid {
+        mirrored_prefixes "DISLMDB_SHARD_FLAG_MIRRORED — any node may write"
+        other_prefixes "owner-gated like shard"
+    }
+}
+
+env {
+    // Set at open (never commit secrets).
+    required_multi_node ["cluster key / network.has_cluster_key"]
+    regional [
+        "DISLMDB_REGION"
+        "DISLMDB_LOCALITY"
+        "DISLMDB_VOTING"
+        "DISLMDB_TOPOLOGY_MODE"
+        "DISLMDB_REGION_SECRET"
+        "DISLMDB_CROSS_REGION_SECRET"
+        "DISLMDB_SEED_REGIONAL"
+        "DISLMDB_RTT_BUDGET_MS"
+        "DISLMDB_MAX_PEERS"
+    ]
+}
+
+dial {
+    preference "same region, then locality; RTT EWMA soft-rejects over budget"
+    seeds "DISLMDB_SEED_REGIONAL or network.seed_nodes — closest hub first"
+    plane_keys "mismatch fail-closed (plane_auth_fail); rotate per README"
+}
+
+failure_domains {
+    loss_of_leaf "hub quorum unaffected; leaf rejoin + catch-up"
+    loss_of_hub_minority "remaining voters elect; learners follow new leader"
+    loss_of_hub_majority "no local commits until majority returns or emergency reconfigure"
+    split_brain "transport auth + single cluster key; do not dual-primary a shard without map update"
+}
+
+checklist [
+    "1. Pick topology_mode before load (mirror vs shard vs hybrid)"
+    "2. Size hub voter sets small; push edges to DISLMDB_VOTING=off"
+    "3. One DISLMDB_REGION string per voter set; set locality for AZ/rack"
+    "4. Distinct region vs cross-region secrets; rotate cross first"
+    "5. Seed leaves at regional hubs; set RTT budget for far peers"
+    "6. Soft max_peers only as a safety rail — not a substitute for topology"
+    "7. IT refs: test_topo_plane, test_topo_modes, test_topo_forward, test_raft_learner, orb region_mirror"
+]
+
+open_gaps {
+    // Still Phase K work — playbook does not invent missing features.
+    formal_multi_region_it "dedicated multi-region soak beyond topo_plane / orb fake-region"
+    published_slos "latency/availability budgets for hub vs leaf"
+}

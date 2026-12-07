@@ -1,0 +1,67 @@
+// DisLMDB in-process ACL + RBAC (independent of transport crypto / mTLS / QUIC PKI).
+// enable_acl defaults false; persisted under meta key "enable_acl" when persist_state.
+
+acl {
+  modes {
+    off "no checks; grant APIs return INVALID_OPERATION"
+    on "principal + grant/role tables required for gated ops"
+  }
+
+  persist {
+    enable_acl "meta key enable_acl; load restores flag"
+    legacy_fail_closed "grants on disk without enable_acl key → force enable_acl=true"
+    keys ["acl_grants" "acl_prefix_grants" "acl_roles" "acl_role_members" "acl_delegates" "enable_acl"]
+  }
+
+  global {
+    bits ["READ" "WRITE" "ADMIN"]
+    api ["dislmdb_acl_set_principal" "dislmdb_acl_grant" "dislmdb_acl_revoke" "dislmdb_acl_get"]
+    bootstrap "empty table: any caller may grant once (typically ALL to self)"
+    admin "membership, cluster key, ACL/RBAC mutations, checkpoint"
+  }
+
+  prefix {
+    // Byte-prefix grants for READ/WRITE only (ADMIN never via prefix).
+    api ["dislmdb_acl_grant_prefix" "dislmdb_acl_revoke_prefix" "dislmdb_acl_get_prefix"]
+    match "longest matching prefix for current principal"
+    combine "global grant OR matching prefix grant OR prefix-scoped role"
+    persist_key "acl_prefix_grants"
+    example "grant carol WRITE on user/carol/ → put user/carol/x ok; user/alice/x denied"
+  }
+
+  rbac {
+    api ["dislmdb_acl_role_define" "dislmdb_acl_role_undefine" "dislmdb_acl_role_get"
+         "dislmdb_acl_role_assign" "dislmdb_acl_role_unassign" "dislmdb_acl_effective"]
+    global_role "empty key_prefix — bits apply env-wide (may include ADMIN)"
+    scoped_role "non-empty prefix — READ/WRITE only, longest-match with prefix grants"
+    effective "direct grant ∪ empty-prefix role memberships"
+    persist_keys ["acl_roles" "acl_role_members"]
+    example "role writer={READ,WRITE}; assign eve → eve can put anywhere"
+  }
+
+  delegates {
+    // Shared cluster HMAC cannot cryptographically prove app principals.
+    // FWD3/SYN2 wire principal is only honored when bound as below.
+    api ["dislmdb_acl_grant_delegate" "dislmdb_acl_revoke_delegate"]
+    accept [
+      "empty principal (anonymous)"
+      "principal == authenticated origin (node_id)"
+      "ADMIN-granted (peer_node_id, principal) delegate entry"
+    ]
+    persist_key "acl_delegates"
+    wire ["FWD3 forward RPC" "SYN2 SYNC_REQUEST wrap"]
+  }
+
+  reserved_dbis {
+    rule "names starting with __ are internal (meta, raft, bytecode, …)"
+    reject ["dislmdb_dbi_open" "oplog record/apply" "forward apply"]
+  }
+
+  gated {
+    put_del "dislmdb_put / dislmdb_del / index_* / put_versioned → key-scoped WRITE"
+    get_versioned "key-scoped READ"
+    index_get_scan "key-scoped READ on secondary (+ primary when fetched)"
+    bytecode_get "global READ"
+    admin_ops "global ADMIN (direct or global role)"
+  }
+}

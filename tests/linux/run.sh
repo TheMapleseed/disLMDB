@@ -40,6 +40,7 @@ COPYFILE_DISABLE=1 tar -T "$work/files.list" -cf "$work/repo.tar"
 set +e
 docker run --rm --platform "$platform" \
     -e "DISLMDB_VERIFY_LOOPS=${DISLMDB_VERIFY_LOOPS:-5}" \
+    -e "DISLMDB_VERIFY_FULL=${DISLMDB_VERIFY_FULL:-0}" \
     -v "$out:/out" \
     -v "$work/repo.tar:/tmp/repo.tar:ro" \
     -v "$root/tests/linux/verify.sh:/tmp/verify.sh:ro" \

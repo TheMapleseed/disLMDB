@@ -146,7 +146,9 @@ int main(void)
         }
     }
 
+    fprintf(stderr, "churn rounds_ok=%d of 6\n", rounds_ok);
     EXPECT_TRUE(&ctx, "churn_rounds_ok", rounds_ok >= 4);
+    EXPECT_EQ_INT(&ctx, "churn_full_rejoin_every_round", rounds_ok, 6);
 
     if (c) {
         dislmdb_env_close(c);

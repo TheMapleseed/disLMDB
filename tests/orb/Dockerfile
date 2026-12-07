@@ -1,34 +1,32 @@
-# DisLMDB OrbStack / Docker multi-node image (Linux + OpenSSL).
+# DisLMDB OrbStack / Docker multi-node image (Linux + OpenSSL, Clang 18).
 # Build from repo root: docker build -f tests/orb/Dockerfile -t dislmdb-orb:local .
-FROM debian:bookworm-slim AS build
+#
+# The vendored Mbed TLS is built by the project Makefile itself (the `lib`
+# target), which skips upstream's generated-file step; never invoke Mbed TLS's
+# own Makefile here (3.6.8 needs a Python generator for that path).
+FROM ubuntu:24.04 AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      clang make ca-certificates libssl-dev uuid-dev \
+      clang make ca-certificates libssl-dev uuid-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 COPY . .
 
-# Bookworm clang-14 speaks C23 as -std=c2x; force Linux OpenSSL path.
-# Mbed TLS static libs must be -fPIC for linking into libdislmdb.so.
-RUN make clean \
- && make -C third_party/mbedtls/library CC=clang CFLAGS="-O2 -fPIC" \
-      libmbedtls.a libmbedx509.a libmbedcrypto.a \
- && make lib build/bin/orb_node_agent build/bin/orb_ctl \
-      CC=clang \
-      STD=-std=c2x \
-      CPPFLAGS="-D_DEFAULT_SOURCE -Iinclude -Isrc -IEnhanced-PBFT-mechanism -IEnhanced-Raft-mechanism -Ithird_party/mbedtls/include -DDISLMDB_USE_OPENSSL" \
-      LIBS="-lpthread -luuid -lcrypto" \
-      RPATH="-Wl,-rpath,/opt/dislmdb/lib" \
-      SHARED_EXT=so \
-      SHARED_FLAGS="-shared -Wl,-soname,libdislmdb.so"
+# Use the Makefile's own Linux configuration (OpenSSL, _GNU_SOURCE, soname,
+# $ORIGIN/../lib rpath, which resolves to /opt/dislmdb/lib below). Overriding
+# CPPFLAGS here would diverge from the tested build. Warnings fail the image.
+RUN make lib build/bin/orb_node_agent build/bin/orb_ctl CC=clang > /tmp/build.log 2>&1; \
+    rc=$?; cat /tmp/build.log; \
+    if [ "$rc" -ne 0 ]; then exit "$rc"; fi; \
+    if grep -q 'warning[:]' /tmp/build.log; then echo "orb image: compiler warnings" >&2; exit 1; fi
 
-FROM debian:bookworm-slim
+FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      libssl3 libuuid1 ca-certificates \
+      libssl3t64 libuuid1 zlib1g ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=build /src/build/lib/libdislmdb.so /opt/dislmdb/lib/
+COPY --from=build /src/build/lib/libdislmdb.so* /opt/dislmdb/lib/
 COPY --from=build /src/build/bin/orb_node_agent /opt/dislmdb/bin/orb_node_agent
 COPY --from=build /src/build/bin/orb_ctl /opt/dislmdb/bin/orb_ctl
 

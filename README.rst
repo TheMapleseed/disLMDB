@@ -199,7 +199,17 @@ Recent hardening, all covered by the suites above:
   AEAD confidentiality limit.
 - **Build:** Clang-only enforced in Makefile and CMake; CMake links the vendored
   Mbed TLS once (no duplicate-library linker warning).
-- **Orb lane:** the test admin port is published on ``127.0.0.1`` only.
+- **Orb lane:** the test admin port is published on ``127.0.0.1`` only; the
+  image builds with the Makefile's own Linux configuration and fails on any
+  compiler warning.
+- **QUIC peer restart:** a peer that restarts on the same address used to stay
+  unreachable for outbound traffic (the sender kept its stale session). Sends
+  now use the session the peer most recently proved with authenticated
+  traffic; stale sessions are evicted first. The churn tests now require a full
+  rejoin in every round.
+- **Battery:** ``make check-all`` (gate, install, fault loop, stress, QUIC
+  soak, SLO gate, orb) with a per-run watchdog, per-round progress and kept
+  failure logs; runs nightly in CI.
 
 Upgrade notes:
 
@@ -456,10 +466,13 @@ Build & test
    make check-sandbox   # unit + rigs (no LMDB mmap — agent/sandbox safe)
    make check-integration
    make check-orb       # Docker/OrbStack
+   make check-fault-loop  # leader-kill / fault / TCP suites x5 (DISLMDB_FAULT_LOOPS)
    make check-stress    # soak (incl. QUIC ×20)
    make check-quic-soak
-   make measure-slos
+   make check-slos      # election / catch-up p99 vs budgets (fails over budget)
+   make measure-slos    # print the numbers only
    make check           # sandbox + unit + integration (+ e2e)
+   make check-all       # the full battery: all of the above + check-install + orb
    make rust-bindings
    make go-bindings     # soft-skip if go absent
    make ts-bindings     # soft-skip if node >= 26 absent
@@ -471,8 +484,10 @@ Build & test
    tests/linux/run.sh amd64
 
 Every command above, the release checklist, and how to write and triage tests
-are documented in `tests/testing.rst <tests/testing.rst>`_. The suite gate is
-``make check``; a release additionally requires the Linux runs.
+are documented in `tests/testing.rst <tests/testing.rst>`_. The per-PR gate is
+``make check`` plus a 3× fault loop (``.github/workflows/ci.yml``); the full
+battery, ``make check-all``, runs nightly on all three platforms
+(``.github/workflows/nightly.yml``) and is required for a release.
 
 Install & consume
 ~~~~~~~~~~~~~~~~~
@@ -524,8 +539,9 @@ CMake (optional; same Clang-only rule):
      - ``tests/e2e/``
      - Scenario scripts vs golden outputs (01–06)
    * - Stress / SLO
-     - ``make check-stress``, ``measure-slos``, ``check-quic-soak``
-     - Soak gates — see ``docs/soak_slos.kdl``
+     - ``make check-fault-loop``, ``check-stress``, ``check-quic-soak``,
+       ``check-slos`` (all part of ``check-all``)
+     - Soak and SLO gates — see ``docs/soak_slos.kdl``
 
 Agent sandboxes block LMDB ``mmap`` — use ``check-sandbox`` there; run
 ``check-integration`` on a normal host shell.

@@ -33,8 +33,12 @@ install_manifest.txt
 *~
 .DS_Store
 
-# Doxygen output
-docs/
+# Doxygen output (CMake writes it to <build>/doxygen; these guard a manual run
+# from the repo root). docs/*.kdl are hand-written playbooks and ARE tracked.
+/docs/html/
+/docs/latex/
+/html/
+/latex/
 doxygen_warnings.log
 
 # Test databases and temporary files

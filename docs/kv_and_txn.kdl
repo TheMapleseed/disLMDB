@@ -1,0 +1,86 @@
+// DisLMDB application conventions: keys, UUIDs, transactions, sharding.
+// Normative for apps; does not change the C API. See also README.md.
+
+kv {
+    // Keys and values are opaque byte strings (MDB_val). No UTF-8 requirement.
+    opaque_bytes true
+    // Empty keys follow LMDB rules (generally rejected by LMDB).
+    empty_key "lmdb_rejected"
+}
+
+uuid {
+    // UUIDv7 (and any UUID) is a normal key/value — no special type.
+    // Prefer 16-byte binary for compact, time-ordered B+tree layout.
+    recommended_encoding "binary-16"
+    // ASCII / hex / RFC string forms also work; they sort as text, not time.
+    also_ok ["rfc4122-string" "hex-32"]
+    // Example key layout for namespaced IDs (ASCII prefix + binary UUID):
+    //   "evt/" (4 bytes) || uuidv7_bytes (16)  → 20-byte key
+    namespaced_layout "textual_prefix + binary_uuid"
+}
+
+shard_prefix {
+    // Shard map key_prefix is a NUL-terminated C string (max 128 incl. NUL).
+    // Do NOT put raw 16-byte UUIDs in key_prefix.
+    form "c_string"
+    max_len 128
+    // Longest-prefix match on the full user key (byte compare).
+    match "longest_prefix"
+    examples ["user/" "evt/" "acct/"]
+}
+
+txn {
+    // One dislmdb_txn_begin … commit batches all dislmdb_put/del into one
+    // consensus oplog payload (Raft/PBFT). Apply opens one LMDB write txn
+    // and applies every op — multi-key and multi-named-DBI are atomic at apply.
+    multi_key_atomic_apply true
+    multi_named_dbi_in_one_txn true
+    // Local staging uses one LMDB write txn; after quorum, staging is aborted
+    // and the durable state comes from the consensus apply path.
+    client_success_after "consensus_commit"
+    // SOLO: staging commit is local LMDB ACID (no replica).
+    solo "local_lmdb_acid"
+
+    limits {
+        // Auto-forward (shard owner RPC) only when the txn has no prior local
+        // pending ops. Mixed local writes + forward in one txn is rejected.
+        no_mixed_local_and_auto_forward true
+        // Prefer: all keys writable locally, OR a single auto-forwarded op alone.
+        shard_pattern "one_owner_per_txn_or_forward_only"
+        // Nested parent txns: follow LMDB; distributed write tracking is on the
+        // top-level distributed write txn.
+        nested "lmdb_rules"
+    }
+}
+
+indexes {
+    // App-owned secondary DBI; helpers keep primary+index in one oplog batch.
+    secondary "app_owned"
+    api ["dislmdb_index_put" "dislmdb_index_del" "dislmdb_index_get" "dislmdb_index_scan"]
+    put "dislmdb_index_put(txn, primary, index, pkey, pval, skey, 0)"
+    get "dislmdb_index_get — secondary → primary key → primary value"
+    scan "dislmdb_index_scan — optional start + byte-prefix filter + limit + callback"
+    // Open floors maxdbs to at least 8 (meta + raft/bytecode + app DBIs).
+    maxdbs_floor 8
+}
+
+versioned {
+    // Optional LWW: 8-byte BE version prefix + payload.
+    api ["dislmdb_put_versioned" "dislmdb_get_versioned"]
+    header_bytes 8
+    stale "DISLMDB_ERR_OPERATION_REJECTED when existing version >= new"
+    mirror_policy "DISLMDB_MIRROR_CLIENT_TIMESTAMP / DISLMDB_MIRROR_CONFLICT=lww"
+}
+
+reads {
+    // mdb_get / cursors on dislmdb_get_lmdb_txn(txn) — local snapshot.
+    // Shard remote read: dislmdb_topo_get / dislmdb_topo_forward_get.
+    local "lmdb_snapshot"
+    shard_proxy "dislmdb_topo_get"
+}
+
+durability {
+    // After successful commit on Raft/PBFT, followers apply the same oplog.
+    // Crash before fsync: see raft_wal_sync_every + checkpoint / force_sync.
+    see "TODO.md durability table"
+}

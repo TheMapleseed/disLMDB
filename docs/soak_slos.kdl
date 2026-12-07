@@ -1,0 +1,127 @@
+// DisLMDB soak / chaos gates (Phase K — living document).
+// These are engineering targets for CI/ops, not product SLAs.
+
+gates {
+    check_sandbox {
+        command "make check-sandbox"
+        expect "exit 0"
+        when "every PR / agent sandbox"
+    }
+    check_integration {
+        command "make check-integration"
+        expect "exit 0"
+        when "every PR on host with mmap"
+    }
+    check_stress {
+        command "make check-stress"
+        expect "exit 0"
+        includes [
+            "20× test_raft_mtls"
+            "20× test_raft_quic"
+            "test_raft_matrix"
+            "test_connect_churn"
+            "test_cluster_rig"
+        ]
+        when "nightly / pre-release"
+    }
+    geo_and_quic_its {
+        commands [
+            "test_geo_regions"
+            "test_connect_churn_quic"
+            "test_quic_pki_reject"
+            "test_multikey_txn"
+            "test_slo_baseline"
+        ]
+        when "make check-integration"
+    }
+    check_fault_loop {
+        command "make check-fault-loop"
+        loops_env "DISLMDB_FAULT_LOOPS" // default 5; CI PRs use 3
+        expect "exit 0 (0 failures across loops x 4 suites)"
+        includes [
+            "test_raft_leader_kill"
+            "test_raft_fault"
+            "test_fault_tolerance"
+            "test_raft_tcp"
+        ]
+        when "every PR (3 loops) / nightly / pre-release (5 loops)"
+    }
+    check_orb {
+        command "make check-orb"
+        expect "exit 0"
+        transports "DISLMDB_ORB_TRANSPORT=both|tcp|udp"
+        when "nightly; REQUIRE_ORB=1 makes a missing runtime a failure"
+    }
+    check_slos {
+        command "make check-slos"
+        expect "exit 0 + election p99 and catch-up p99 within budgets{}"
+        overrides "DISLMDB_SLO_ELECT_P99_MS / DISLMDB_SLO_CATCHUP_P99_MS"
+        when "nightly / pre-release"
+    }
+    measure_slos {
+        command "make measure-slos"
+        rounds_env "DISLMDB_SLO_ROUNDS" // default 10
+        expect "exit 0 + prints hub_election_* / leaf_catchup_*"
+        when "refresh measured{} below after hardware/config change"
+    }
+    check_all {
+        command "make check-all"
+        expect "exit 0"
+        includes [
+            "make check"
+            "make check-install"
+            "make check-fault-loop"
+            "make check-stress"
+            "make check-quic-soak"
+            "make check-slos"
+            "make check-orb-auto"
+        ]
+        workflow ".github/workflows/nightly.yml"
+        when "nightly (all three platforms) / release candidate"
+    }
+}
+
+quic {
+    // Beyond single-pass IT: stress repeats catch simultaneous-open flakes.
+    min_repeats_in_stress 20
+    parity_with_mtls "matched — 20× raft_quic in check-stress (same as mTLS); churn+pki ITs shipped"
+    verified_local "2026-11-11 Darwin arm64 — 20× test_raft_quic FAILS=0"
+    its [
+        "test_raft_quic"
+        "test_connect_churn_quic"
+        "test_quic_pki_reject"
+    ]
+    long_soak {
+        command "make check-quic-soak"
+        rounds_env "DISLMDB_QUIC_SOAK_ROUNDS" // default 30 ≈ minutes on typical CI hosts
+        includes [
+            "N× test_raft_quic"
+            "N× test_connect_churn_quic"
+            "1× test_quic_pki_reject"
+        ]
+        when "nightly / pre-release (optional; not in default make check)"
+    }
+}
+
+// Soft budgets derived from measured{} (localhost UDP hub+learner).
+// Re-run `make measure-slos` before tightening; do not invent numbers.
+budgets {
+    hub_election_p99_ms 1000  // measured ~214ms @ election 150–300ms
+    leaf_catchup_p99_ms 500   // measured ~89ms put→learner see
+    stress_flake_budget "0 fails in check-stress gate"
+    note "IT soft-asserts both p99 < 5000ms; budgets above are engineering targets"
+}
+
+measured {
+    // Baseline: tests/integration/test_slo_baseline.c — east voting hub + west learner.
+    captured_utc "2026-11-11"
+    host "Darwin arm64 (localhost)"
+    transport "UDP"
+    topology "DISLMDB_TOPO_MIRROR; election_timeout 150–300ms; heartbeat 60ms"
+    samples 8
+    command "DISLMDB_SLO_ROUNDS=8 ./build/bin/test_slo_baseline"
+    hub_election_p50_ms 213
+    hub_election_p99_ms 214
+    leaf_catchup_p50_ms 86
+    leaf_catchup_p99_ms 89
+}

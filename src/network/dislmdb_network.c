@@ -89,6 +89,15 @@ typedef struct net_quic_session {
     bool have_pn_in;
     uint64_t largest_pn_in;
     uint64_t pn_in_seen; /* bit i: largest_pn_in - i was accepted */
+    /*
+     * Liveness proof: time (ms) the peer last showed it holds these keys — a
+     * client-verified handshake or an authenticated 1-RTT packet from it. 0 =
+     * unproven (e.g. server side before the peer's first 1-RTT packet). When a
+     * peer restarts, its old session stops being proven and the new one takes
+     * over for sending; an unauthenticated Initial can never win that race.
+     */
+    uint64_t last_rx_ms;
+    uint64_t install_seq; /* tie-break: newer install wins among equals */
 } net_quic_session;
 
 /** Record @p pn as received; false if it is a replay or too old. */
@@ -192,25 +201,53 @@ typedef struct network_context {
     uint32_t hs_depth;
     /* QUIC substrate sessions (Initial → 1-RTT). */
     net_quic_session quic_sessions[NET_QUIC_SESSIONS_MAX];
+    uint64_t quic_install_seq;
     net_quic_pending quic_pending[NET_QUIC_SESSIONS_MAX];
     dislmdb_quic_tls_identity *quic_identity; /* leaf+key for CertificateVerify */
     bool quic_pki_strict; /* true when PEM CA configured — chain verify required */
 } network_context;
 
-/** New keys mean a new packet number space: the receive window starts empty. */
-static void quic_session_install(net_quic_session *qs, const dislmdb_quic_conn *conn,
-                                 const struct sockaddr_in *peer)
+/** Monotonic ms, never 0 (0 marks an unproven session). */
+static uint64_t quic_proof_now_ms(void)
 {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u + 1u;
+}
+
+/** a is preferred over b: more recently proven, then more recently installed. */
+static bool quic_session_fresher(const net_quic_session *a, const net_quic_session *b)
+{
+    if (a->last_rx_ms != b->last_rx_ms) {
+        return a->last_rx_ms > b->last_rx_ms;
+    }
+    return a->install_seq > b->install_seq;
+}
+
+/** New keys mean a new packet number space: the receive window starts empty. */
+static void quic_session_install(network_context *ctx, net_quic_session *qs,
+                                 const dislmdb_quic_conn *conn,
+                                 const struct sockaddr_in *peer, bool proven)
+{
+    if (qs->active) {
+        dislmdb_quic_conn_reset(&qs->conn);
+    }
     qs->active = true;
     qs->conn = *conn;
     qs->peer = *peer;
     qs->have_pn_in = false;
     qs->largest_pn_in = 0;
     qs->pn_in_seen = 0;
+    qs->last_rx_ms = proven ? quic_proof_now_ms() : 0;
+    qs->install_seq = ++ctx->quic_install_seq;
 }
 
+/**
+ * Store a session after a handshake. @p proven: the peer has demonstrated the
+ * keys (client side, after verifying the server's flight). Caller holds lock.
+ */
 static int quic_session_store(network_context *ctx, const dislmdb_quic_conn *conn,
-                              const struct sockaddr_in *peer)
+                              const struct sockaddr_in *peer, bool proven)
 {
     if (!ctx || !conn || !peer || !conn->has_app_keys || conn->scid_len == 0) {
         return -1;
@@ -220,18 +257,24 @@ static int quic_session_store(network_context *ctx, const dislmdb_quic_conn *con
             ctx->quic_sessions[i].conn.scid_len == conn->scid_len &&
             memcmp(ctx->quic_sessions[i].conn.scid, conn->scid, conn->scid_len) ==
                 0) {
-            quic_session_install(&ctx->quic_sessions[i], conn, peer);
+            quic_session_install(ctx, &ctx->quic_sessions[i], conn, peer, proven);
             return 0;
         }
     }
     for (uint32_t i = 0; i < NET_QUIC_SESSIONS_MAX; i++) {
         if (!ctx->quic_sessions[i].active) {
-            quic_session_install(&ctx->quic_sessions[i], conn, peer);
+            quic_session_install(ctx, &ctx->quic_sessions[i], conn, peer, proven);
             return 0;
         }
     }
-    /* Evict slot 0 when full (substrate). */
-    quic_session_install(&ctx->quic_sessions[0], conn, peer);
+    /* Full: evict the stalest session (least recently proven, then oldest). */
+    uint32_t victim = 0;
+    for (uint32_t i = 1; i < NET_QUIC_SESSIONS_MAX; i++) {
+        if (quic_session_fresher(&ctx->quic_sessions[victim], &ctx->quic_sessions[i])) {
+            victim = i;
+        }
+    }
+    quic_session_install(ctx, &ctx->quic_sessions[victim], conn, peer, proven);
     return 0;
 }
 
@@ -308,7 +351,7 @@ static bool quic_pending_try_complete(network_context *ctx, net_quic_pending *pe
         return false;
     }
     *peer_out = pend->peer;
-    (void)quic_session_store(ctx, &pend->conn, &pend->peer);
+    (void)quic_session_store(ctx, &pend->conn, &pend->peer, true);
     for (int ci = 0; ci < ctx->conn_cap; ci++) {
         if (!ctx->connections[ci].in_use) {
             continue;
@@ -2214,17 +2257,18 @@ static int write_framed(network_context *ctx, int fd,
         if (ctx->transport == DISLMDB_TRANSPORT_QUIC ||
             ctx->transport == DISLMDB_TRANSPORT_BOTH) {
             pthread_mutex_lock(&ctx->lock);
+            /* A restarted peer leaves a stale session behind: send on the one
+             * it most recently proved it holds. */
             net_quic_session *qs = NULL;
             for (uint32_t qi = 0; qi < NET_QUIC_SESSIONS_MAX; qi++) {
-                if (!ctx->quic_sessions[qi].active ||
-                    !ctx->quic_sessions[qi].conn.has_app_keys) {
+                net_quic_session *cand = &ctx->quic_sessions[qi];
+                if (!cand->active || !cand->conn.has_app_keys) {
                     continue;
                 }
-                if (ctx->quic_sessions[qi].peer.sin_addr.s_addr ==
-                        to.sin_addr.s_addr &&
-                    ctx->quic_sessions[qi].peer.sin_port == to.sin_port) {
-                    qs = &ctx->quic_sessions[qi];
-                    break;
+                if (cand->peer.sin_addr.s_addr == to.sin_addr.s_addr &&
+                    cand->peer.sin_port == to.sin_port &&
+                    (!qs || quic_session_fresher(cand, qs))) {
+                    qs = cand;
                 }
             }
             if (qs) {
@@ -2870,7 +2914,7 @@ static void *network_thread(void *arg)
                                             dislmdb_quic_conn_reset(&drop->conn);
                                         }
                                         (void)quic_session_store(ctx, &qconn,
-                                                                 &peer);
+                                                                 &peer, false);
                                         ctx->stats.total_messages_sent +=
                                             (ini_len > 0 ? 1u : 0u) +
                                             (hsp_len > 0 ? 1u : 0u);
@@ -2940,6 +2984,7 @@ static void *network_thread(void *arg)
                                 quic_session_accept_pn(qs, qpn) &&
                                 plain_len > 0 && plain_len <= sizeof(quic_dqgm)) {
                                 qs->peer = peer;
+                                qs->last_rx_ms = quic_proof_now_ms();
                                 ctx->stats.total_messages_received++;
                                 memcpy(quic_dqgm, plain, plain_len);
                                 quic_dqgm_len = plain_len;

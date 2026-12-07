@@ -59,8 +59,13 @@ jobs:
       - name: Build library
         run: make lib
 
-      - name: Sandbox-safe test suite
-        run: make check-sandbox
+      # Unit + rigs + LMDB-backed integration + e2e goldens (the full gate).
+      - name: Full test suite
+        run: make check
+
+      # Timing flakes hide in a single pass; repeat the fault suites.
+      - name: Fault loop
+        run: make check-fault-loop DISLMDB_FAULT_LOOPS=3
 
       - name: Install tree + pkg-config consumer
         run: make check-install

@@ -94,6 +94,10 @@ int main(void)
 
     int rounds_ok = 0;
     for (int round = 0; round < 4; round++) {
+        const uint64_t t0 = it_mono_ms();
+#define CHURN_NOTE(what)                                                            \
+    fprintf(stderr, "churn round %d: %s (+%llums)\n", round, (what),               \
+            (unsigned long long)(it_mono_ms() - t0))
         if (b) {
             dislmdb_env_close(b);
             b = NULL;
@@ -108,21 +112,26 @@ int main(void)
         DISLMDB_env *live[2] = {a, c};
         char lid[64] = {0};
         if (it_wait_leader(live, 2, lid, sizeof(lid), 20000) != 0) {
+            CHURN_NOTE("no leader with B down");
             continue;
         }
         DISLMDB_env *w = (strcmp(lid, "ccq-c") == 0) ? c : a;
         if (it_put_kv(w, k, v) != 0) {
+            CHURN_NOTE("put with B down failed");
             continue;
         }
         if (it_wait_val(a, k, v, 15000) != 0 || it_wait_val(c, k, v, 15000) != 0) {
+            CHURN_NOTE("majority commit with B down not visible");
             continue;
         }
+        CHURN_NOTE("majority commit with B down ok");
 
         /* Majority commit while B is down counts as a successful churn half. */
         int half = 1;
 
         if (open_quic(&b, "./it_ccq_b", "ccq-b", PORT_B, seed, key, peers_b, 2) !=
             0) {
+            CHURN_NOTE("reopen B failed");
             b = NULL;
             rounds_ok += half;
             continue;
@@ -134,6 +143,7 @@ int main(void)
         snprintf(k2, sizeof(k2), "qrejoin_%d", round);
         snprintf(v2, sizeof(v2), "r%d", round);
         if (it_wait_leader(envs, 3, lid, sizeof(lid), 25000) != 0) {
+            CHURN_NOTE("no leader after B rejoined");
             rounds_ok += half;
             continue;
         }
@@ -144,20 +154,29 @@ int main(void)
             w = c;
         }
         if (it_put_kv(w, k2, v2) != 0) {
+            CHURN_NOTE("put after rejoin failed");
             rounds_ok += half;
             continue;
         }
-        if (it_wait_val(a, k2, v2, 20000) == 0 &&
-            it_wait_val(b, k2, v2, 20000) == 0 &&
-            it_wait_val(c, k2, v2, 20000) == 0) {
+        const int seen_a = it_wait_val(a, k2, v2, 20000) == 0;
+        const int seen_b = seen_a && it_wait_val(b, k2, v2, 20000) == 0;
+        const int seen_c = seen_b && it_wait_val(c, k2, v2, 20000) == 0;
+        if (seen_c) {
+            CHURN_NOTE("full rejoin ok");
             rounds_ok += 2; /* down-commit + full rejoin */
         } else {
+            fprintf(stderr, "churn round %d: rejoin write not on all nodes (a=%d b=%d c=%d) (+%llums)\n",
+                    round, seen_a, seen_b, seen_c, (unsigned long long)(it_mono_ms() - t0));
             rounds_ok += half;
         }
+#undef CHURN_NOTE
     }
+    fprintf(stderr, "churn rounds_ok=%d of 8\n", rounds_ok);
 
-    /* Need at least two successful majority-while-down commits (or one full rejoin). */
+    /* Every round must commit with B down AND fully re-replicate after B
+     * restarts on the same address (stale QUIC session must not be used). */
     EXPECT_TRUE(&ctx, "quic_churn_rounds_ok", rounds_ok >= 2);
+    EXPECT_EQ_INT(&ctx, "quic_churn_full_rejoin_every_round", rounds_ok, 8);
 
     if (c) {
         dislmdb_env_close(c);

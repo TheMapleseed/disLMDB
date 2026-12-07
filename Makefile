@@ -180,7 +180,8 @@ BASIC_TEST := $(BINDIR)/dislmdb_test
 E2E_RUNNER := $(BINDIR)/e2e_runner
 
 .PHONY: all dirs lib mbedtls examples test-bins check check-sandbox check-integration \
-        check-orb check-stress orb-bins unit unit-sandbox rig integration e2e test \
+        check-orb check-orb-auto check-stress check-quic-soak check-fault-loop \
+        check-slos check-all measure-slos orb-bins unit unit-sandbox rig integration e2e test \
         clean smoke-example pc rust-bindings go-bindings py-bindings ts-bindings \
         install uninstall check-install stage-bindings
 
@@ -525,22 +526,38 @@ integration: $(INTEGRATION_TESTS) $(BASIC_TEST)
 	@cd $(BUILD) && ./bin/test_pbft_viewchange
 	@cd $(BUILD) && ./bin/test_fault_tolerance
 
+# --- Loop / soak gates ---------------------------------------------------------
+# Every run goes through a watchdog (a hung suite fails with rc=124 instead of
+# stalling the battery), prints one progress line per round, and keeps the
+# full log of any failing run under build/soak-logs/ (passing logs are removed).
+DISLMDB_TEST_TIMEOUT ?= 600
+WITH_TIMEOUT := $(CURDIR)/tests/harness/with_timeout.sh
+SOAK_LOGS    := $(abspath $(BUILD))/soak-logs
+ROOT_ABS     := $(CURDIR)
+BIN_ABS      := $(abspath $(BINDIR))
+BUILD_ABS    := $(abspath $(BUILD))
+# run <label> <round> <cwd> <executable>
+SOAK_PRELUDE = mkdir -p "$(SOAK_LOGS)"; fails=0; start=$$(date +%s); \
+	run() { log="$(SOAK_LOGS)/$$1_$$2.log"; \
+	  if (cd "$$3" && "$(WITH_TIMEOUT)" $(DISLMDB_TEST_TIMEOUT) "$$4" > "$$log" 2>&1); then rm -f "$$log"; \
+	  else rc=$$?; fails=$$((fails+1)); echo "  FAIL $$1 round $$2 (rc=$$rc; log: $$log)"; fi; }; \
+	progress() { echo "  round $$1/$$2 done ($$(( $$(date +%s) - start ))s elapsed, $$fails failures)"; }
+
 # Repeat flake-prone / matrix cells for soak confidence
 check-stress: $(BINDIR)/test_raft_mtls $(BINDIR)/test_raft_matrix \
 		$(BINDIR)/test_connect_churn $(BINDIR)/test_cluster_rig \
 		$(BINDIR)/test_raft_quic
 	@echo ""
-	@echo ">>>> Stress (repeat flake-prone + matrix + churn + QUIC)"
-	@fails=0; \
+	@echo ">>>> Stress (repeat flake-prone + matrix + churn + QUIC; $(DISLMDB_TEST_TIMEOUT)s per run)"
+	@$(SOAK_PRELUDE); \
 	for i in $$(seq 1 20); do \
-	  $(BINDIR)/test_raft_mtls >/dev/null || { fails=$$((fails+1)); echo "raft_mtls fail $$i"; }; \
+	  run raft_mtls $$i "$(ROOT_ABS)" "$(BIN_ABS)/test_raft_mtls"; \
+	  run raft_quic $$i "$(ROOT_ABS)" "$(BIN_ABS)/test_raft_quic"; \
+	  progress $$i 20; \
 	done; \
-	for i in $$(seq 1 20); do \
-	  $(BINDIR)/test_raft_quic >/dev/null || { fails=$$((fails+1)); echo "raft_quic fail $$i"; }; \
-	done; \
-	$(BINDIR)/test_raft_matrix || fails=$$((fails+1)); \
-	$(BINDIR)/test_connect_churn || fails=$$((fails+1)); \
-	cd $(BUILD) && ./bin/test_cluster_rig || fails=$$((fails+1)); \
+	run raft_matrix 1 "$(ROOT_ABS)" "$(BIN_ABS)/test_raft_matrix"; \
+	run connect_churn 1 "$(ROOT_ABS)" "$(BIN_ABS)/test_connect_churn"; \
+	run cluster_rig 1 "$(BUILD_ABS)" ./bin/test_cluster_rig; \
 	if [ $$fails -ne 0 ]; then echo "STRESS FAILED ($$fails)"; exit 1; fi; \
 	echo "Stress PASSED (20× raft_mtls + 20× raft_quic + matrix + connect_churn + cluster_rig)."
 
@@ -556,15 +573,61 @@ DISLMDB_QUIC_SOAK_ROUNDS ?= 30
 check-quic-soak: $(BINDIR)/test_raft_quic $(BINDIR)/test_connect_churn_quic \
 		$(BINDIR)/test_quic_pki_reject
 	@echo ""
-	@echo ">>>> QUIC long soak ($(DISLMDB_QUIC_SOAK_ROUNDS) rounds raft_quic + churn + pki)"
-	@fails=0; \
+	@echo ">>>> QUIC long soak ($(DISLMDB_QUIC_SOAK_ROUNDS) rounds raft_quic + churn + pki; $(DISLMDB_TEST_TIMEOUT)s per run)"
+	@$(SOAK_PRELUDE); \
 	for i in $$(seq 1 $(DISLMDB_QUIC_SOAK_ROUNDS)); do \
-	  $(BINDIR)/test_raft_quic >/dev/null || { fails=$$((fails+1)); echo "raft_quic fail $$i"; }; \
-	  $(BINDIR)/test_connect_churn_quic >/dev/null || { fails=$$((fails+1)); echo "churn_quic fail $$i"; }; \
+	  run raft_quic $$i "$(ROOT_ABS)" "$(BIN_ABS)/test_raft_quic"; \
+	  run churn_quic $$i "$(ROOT_ABS)" "$(BIN_ABS)/test_connect_churn_quic"; \
+	  progress $$i $(DISLMDB_QUIC_SOAK_ROUNDS); \
 	done; \
-	$(BINDIR)/test_quic_pki_reject >/dev/null || fails=$$((fails+1)); \
+	run quic_pki_reject 1 "$(ROOT_ABS)" "$(BIN_ABS)/test_quic_pki_reject"; \
 	if [ $$fails -ne 0 ]; then echo "QUIC SOAK FAILED ($$fails)"; exit 1; fi; \
 	echo "QUIC soak PASSED ($(DISLMDB_QUIC_SOAK_ROUNDS)× raft_quic+churn + pki)."
+
+# Fault loop: the leader-kill / fault-injection / TCP suites repeated to flush
+# out timing flakes that a single pass hides. Zero failures allowed.
+DISLMDB_FAULT_LOOPS ?= 5
+check-fault-loop: $(BINDIR)/test_raft_leader_kill $(BINDIR)/test_raft_fault \
+		$(BINDIR)/test_fault_tolerance $(BINDIR)/test_raft_tcp
+	@echo ""
+	@echo ">>>> Fault loop ($(DISLMDB_FAULT_LOOPS)× leader_kill + raft_fault + fault_tolerance + raft_tcp; $(DISLMDB_TEST_TIMEOUT)s per run)"
+	@$(SOAK_PRELUDE); \
+	for i in $$(seq 1 $(DISLMDB_FAULT_LOOPS)); do \
+	  for t in test_raft_leader_kill test_raft_fault test_fault_tolerance test_raft_tcp; do \
+	    run $$t $$i "$(BUILD_ABS)" ./bin/$$t; \
+	  done; \
+	  progress $$i $(DISLMDB_FAULT_LOOPS); \
+	done; \
+	if [ $$fails -ne 0 ]; then echo "FAULT LOOP FAILED ($$fails)"; exit 1; fi; \
+	echo "Fault loop PASSED ($(DISLMDB_FAULT_LOOPS)× 4 suites)."
+
+# SLO gate: run the baseline and fail if either p99 exceeds its budget.
+# Defaults are the budgets in docs/soak_slos.kdl; override per host with
+# DISLMDB_SLO_ELECT_P99_MS / DISLMDB_SLO_CATCHUP_P99_MS.
+DISLMDB_SLO_ELECT_P99_MS ?= 1000
+DISLMDB_SLO_CATCHUP_P99_MS ?= 500
+check-slos: $(BINDIR)/test_slo_baseline
+	@echo ""
+	@echo ">>>> SLO gate (election p99 <= $(DISLMDB_SLO_ELECT_P99_MS)ms, catch-up p99 <= $(DISLMDB_SLO_CATCHUP_P99_MS)ms)"
+	@out=$$(cd $(BUILD) && DISLMDB_SLO_ROUNDS=$(DISLMDB_SLO_ROUNDS) "$(WITH_TIMEOUT)" $(DISLMDB_TEST_TIMEOUT) ./bin/test_slo_baseline 2>&1) || { echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -E '^(slo_baseline|hub_election|leaf_catchup)'; \
+	e=$$(echo "$$out" | sed -n 's/^hub_election_p99_ms=//p'); \
+	c=$$(echo "$$out" | sed -n 's/^leaf_catchup_p99_ms=//p'); \
+	case "$$e$$c" in ''|*[!0-9]*) echo "SLO GATE FAILED: no p99 figures in output"; exit 1;; esac; \
+	if [ "$$e" -gt $(DISLMDB_SLO_ELECT_P99_MS) ] || [ "$$c" -gt $(DISLMDB_SLO_CATCHUP_P99_MS) ]; then \
+	  echo "SLO GATE FAILED: election p99=$${e}ms catch-up p99=$${c}ms"; exit 1; fi; \
+	echo "SLO gate PASSED (election p99=$${e}ms, catch-up p99=$${c}ms)."
+
+# Orb lane when a container runtime is available. A missing runtime is reported
+# loudly; set REQUIRE_ORB=1 (CI) to make it a failure instead of a skip.
+check-orb-auto:
+	@if docker info >/dev/null 2>&1; then \
+	  $(MAKE) check-orb; \
+	elif [ "$(REQUIRE_ORB)" = "1" ]; then \
+	  echo "ORB LANE FAILED: docker/OrbStack required (REQUIRE_ORB=1) but unavailable"; exit 1; \
+	else \
+	  echo "ORB LANE SKIPPED: docker/OrbStack not available (set REQUIRE_ORB=1 to require it)"; \
+	fi
 
 e2e: $(E2E_RUNNER)
 	@echo ""
@@ -595,6 +658,13 @@ check-orb: orb-bins
 check: check-sandbox unit check-integration
 	@echo ""
 	@echo "All DisLMDB suites PASSED (add 'make check-orb' when Docker/OrbStack is available)."
+
+# The complete battery: the gate, install check, fault loop, stress, QUIC soak,
+# SLO gate and the container lane. Minutes to tens of minutes; use for release
+# candidates and nightly runs (see tests/testing.rst).
+check-all: check check-install check-fault-loop check-stress check-quic-soak check-slos check-orb-auto
+	@echo ""
+	@echo "FULL BATTERY PASSED (check, install, fault loop, stress, QUIC soak, SLOs, orb)."
 
 test: check-sandbox
 

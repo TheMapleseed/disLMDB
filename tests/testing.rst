@@ -54,18 +54,36 @@ Quick reference
    * - ``make check-install``
      - normal host shell
      - Stage-install, then compile and run a pkg-config consumer
+   * - ``make check-fault-loop``
+     - normal host shell
+     - ``leader_kill``, ``raft_fault``, ``fault_tolerance``, ``raft_tcp``
+       repeated ``DISLMDB_FAULT_LOOPS`` times (default 5); any failure fails
    * - ``make check-stress``
      - normal host shell
      - 20× ``raft_mtls``, 20× ``raft_quic``, matrix, churn, cluster rig
    * - ``make check-quic-soak``
      - normal host shell
      - ``DISLMDB_QUIC_SOAK_ROUNDS`` (default 30) × QUIC raft + churn, PKI reject
+   * - ``make check-slos``
+     - normal host shell
+     - Runs the SLO baseline and **fails** if election p99 > 1000 ms or
+       catch-up p99 > 500 ms (``DISLMDB_SLO_ELECT_P99_MS`` /
+       ``DISLMDB_SLO_CATCHUP_P99_MS`` override per host)
    * - ``make measure-slos``
      - normal host shell
-     - Election / catch-up p50 and p99 (``DISLMDB_SLO_ROUNDS``, default 10)
+     - Prints election / catch-up p50 and p99 (``DISLMDB_SLO_ROUNDS``,
+       default 10) without gating; use it to refresh ``docs/soak_slos.kdl``
    * - ``make check-orb``
      - Docker or OrbStack
      - Real process-per-node cluster; see ``tests/orb/README.md``
+   * - ``make check-orb-auto``
+     - nothing (skips cleanly)
+     - ``check-orb`` if a container runtime exists; otherwise prints
+       ``ORB LANE SKIPPED``. ``REQUIRE_ORB=1`` turns the skip into a failure
+   * - ``make check-all``
+     - normal host shell; Docker for the orb lane
+     - **The full battery:** ``check``, ``check-install``, ``check-fault-loop``,
+       ``check-stress``, ``check-quic-soak``, ``check-slos``, ``check-orb-auto``
    * - ``tests/linux/run.sh``
      - Docker or OrbStack
      - Full release verification on Linux arm64 / x86_64 (below)
@@ -112,6 +130,31 @@ Test layers
      - ``tests/linux/``
      - Reproducible Clang-only Linux image and the release verification script
 
+Where each lane runs
+--------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
+
+   * - Trigger
+     - What runs
+   * - Agent / sandbox
+     - ``make check-sandbox``
+   * - Every push and pull request
+       (``.github/workflows/ci.yml``; Linux x86_64, Linux arm64, macOS)
+     - ``make check``, ``make check-fault-loop DISLMDB_FAULT_LOOPS=3``,
+       ``make check-install``, CMake build/install/consumer, Python / Go / Rust
+       bindings; TypeScript binding in its own job
+   * - Nightly and on demand
+       (``.github/workflows/nightly.yml``; same three platforms)
+     - ``make check-all`` — Linux jobs set ``REQUIRE_ORB=1`` so a missing
+       container runtime fails the run; macOS runners have no Docker, so the
+       orb lane reports ``SKIPPED`` there and is covered by the Linux jobs
+   * - Release tag (``.github/workflows/release.yml``)
+     - Per-platform build, test and packaging; run ``make check-all`` and
+       ``tests/linux/run.sh`` first (below)
+
 Procedures
 ----------
 
@@ -138,6 +181,8 @@ macOS (arm64), Linux arm64 and Linux x86_64.
 
    .. code-block:: bash
 
+      make check-all             # 52 suites, e2e 6/6, fault loop, soak, SLOs, orb
+      # or piecewise:
       make check                 # 52 suites, e2e 6/6
       make check-install
       cmake -S . -B /tmp/cb -DCMAKE_C_COMPILER=clang -DCMAKE_INSTALL_PREFIX=/tmp/cprefix
@@ -160,20 +205,27 @@ macOS (arm64), Linux arm64 and Linux x86_64.
    - ``make check-install``
    - CMake Release build + install + consumer project
    - Python, Go and Rust bindings
-   - **Fault loop:** ``test_raft_leader_kill``, ``test_raft_fault``,
-     ``test_fault_tolerance`` and ``test_raft_tcp`` repeated
-     ``DISLMDB_VERIFY_LOOPS`` times (default 5) to flush out timing flakes
+   - **Fault loop:** ``make check-fault-loop`` with
+     ``DISLMDB_VERIFY_LOOPS`` loops (default 5) to flush out timing flakes
+   - With ``DISLMDB_VERIFY_FULL=1``: also ``check-stress``, ``check-quic-soak``
+     and ``check-slos`` (adds a long time under amd64 emulation; SLO budgets
+     assume native hardware, so override them for emulated runs)
 
    Logs and ``summary.txt`` are written to ``build/linux-verify/<arch>/``. The
    script ends with ``VERIFY PASSED`` and exit code 0, or ``VERIFY FAILED``.
 
-3. **Soak (pre-release / nightly):** ``make check-stress`` and
-   ``make check-quic-soak``; re-run ``make measure-slos`` on new hardware and
-   compare with ``docs/soak_slos.kdl``.
+3. **Soak and SLOs:** ``make check-stress``, ``make check-quic-soak`` and
+   ``make check-slos`` (all inside ``check-all``). Re-run
+   ``make measure-slos`` on new hardware and update ``docs/soak_slos.kdl``;
+   never invent numbers.
 
-4. **Containers:** ``make check-orb``. Select the transport with
-   ``DISLMDB_ORB_TRANSPORT=tcp|udp|both``. The admin test port is published on
-   ``127.0.0.1`` only.
+4. **Containers:** ``make check-orb`` (inside ``check-all`` as
+   ``check-orb-auto``). Select the transport with
+   ``DISLMDB_ORB_TRANSPORT=tcp|udp|both``; verify all three before a release.
+   The admin test port is published on ``127.0.0.1`` only. The image builds the
+   vendored Mbed TLS through the project Makefile; ``.dockerignore`` excludes
+   host-built ``*.a`` / ``*.so`` so wrong-architecture archives never reach the
+   image.
 
 CMake builds must be warning-free as well. A Release build uses ``-Werror`` for
 project code; third-party Mbed TLS is compiled with ``-w`` by design.
@@ -201,6 +253,30 @@ Coverage added with the current hardening work
      - ``tests/rig/test_mtls_tcp_rig.c``, ``tests/unit/test_mtls.c``
    * - Live-counter mirroring (metrics vs stats are bounded, not identical)
      - ``tests/integration/test_udp.c``
+   * - Peer restart on the same address: every churn round must commit with
+       the peer down **and** fully re-replicate after it returns (QUIC: the
+       sender must switch to the restarted peer's new session)
+     - ``tests/integration/test_connect_churn.c`` (6/6 rounds),
+       ``tests/integration/test_connect_churn_quic.c`` (8/8; per-round timing
+       on stderr)
+
+Loop and soak gate mechanics
+----------------------------
+
+``check-fault-loop``, ``check-stress``, ``check-quic-soak`` and ``check-slos``
+share one runner:
+
+- **Watchdog:** every suite run goes through ``tests/harness/with_timeout.sh``
+  (``DISLMDB_TEST_TIMEOUT``, default 600 s). A hung suite is killed and fails
+  with ``rc=124``; it can never stall the battery.
+- **Progress:** one line per round with elapsed seconds and the failure count,
+  so a long soak is visibly alive.
+- **Failure logs:** the full output of any failing run is kept in
+  ``build/soak-logs/<suite>_<round>.log``; passing runs leave nothing behind.
+
+Measured on macOS (Apple silicon), 2026-12-07: the whole ``check-all`` took
+26 min — fault loop ×5 ~1.5 min, stress ~4 min, QUIC soak ×30 15 min, SLO gate
+and orb under 1 min each, the rest ``check`` and ``check-install``.
 
 E2E golden workflow
 -------------------
@@ -224,6 +300,9 @@ Writing tests
   read before and after and assert the value lies between the two snapshots.
 - **Never assert immediately after an asynchronous event** (an election, a
   commit, a peer restart). Poll with a bounded deadline instead.
+- **No silent tolerance.** A "pass if at least N of M rounds succeed" check
+  hides real defects (it hid a QUIC peer-restart bug). Require every
+  round, and print per-round outcomes so a slow pass is visible.
 - Add the suite to the ``Makefile`` lists *and* to ``CMakeLists.txt``, then to
   the matching ``unit-sandbox`` / ``integration`` target so ``make check`` runs it.
 - A new failure mode needs a new test in the same change.
@@ -248,6 +327,20 @@ Triage
        read ``build/linux-verify/<arch>/<suite>_<n>.log``
    * - ``ld: warning: ignoring duplicate libraries``
      - A CMake target links ``dislmdb_mbedtls`` more than once
+   * - Orb image build: ``undefined reference to mbedtls_*`` or
+       ``generate_ssl_debug_helpers.py`` missing
+     - Host-built archives leaked into the build context (check
+       ``.dockerignore``), or something invoked Mbed TLS's own Makefile instead
+       of the project's ``make lib``
+   * - ``SLO GATE FAILED``
+     - Re-run on an idle host; if the host is genuinely slower, measure with
+       ``make measure-slos`` and set the override variables rather than
+       editing the budgets
+   * - A soak suite suddenly takes much longer per round
+     - Waits are timing out inside a tolerant check; read the suite's stderr
+       (per-round notes) or its ``build/soak-logs`` entry
+   * - ``FAIL <suite> round N (rc=124 …)``
+     - The watchdog killed a hung run; the log path is printed on the same line
    * - Raft suite hangs on a leader change
      - Check the forwarded-write path (``raft_forward_exactly_once``) and the
        election timeouts in the suite's configuration
