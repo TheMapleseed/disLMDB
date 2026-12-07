@@ -20,6 +20,7 @@ minor=$(sed -n 's/^#define DISLMDB_VERSION_MINOR \([0-9]*\).*/\1/p' "$prefix/inc
 patch=$(sed -n 's/^#define DISLMDB_VERSION_PATCH \([0-9]*\).*/\1/p' "$prefix/include/dislmdb/dislmdb.h")
 
 cmake -S "$here/cmake" -B "$tmp/build" -DCMAKE_PREFIX_PATH="$prefix" \
+    -DCMAKE_C_COMPILER="${CC:-clang}" \
     -DCMAKE_INSTALL_RPATH="$prefix/lib" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
 cmake --build "$tmp/build"
 mkdir "$tmp/db"

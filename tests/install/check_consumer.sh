@@ -29,6 +29,6 @@ fi
 
 mkdir "$tmp/db"
 # shellcheck disable=SC2086  # flags are intentionally word-split
-${CC:-cc} -Wall -Wextra -o "$tmp/consumer" "$here/consumer.c" \
+${CC:-clang} -Wall -Wextra -o "$tmp/consumer" "$here/consumer.c" \
     $cflags $libs "-Wl,-rpath,$prefix/lib"
 "$tmp/consumer" "$tmp/db" "$version"

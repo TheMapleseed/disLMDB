@@ -12,7 +12,7 @@
 // (`make install PREFIX=/usr/local`) and point cgo at the install prefix:
 //
 //	go get github.com/TheMapleseed/disLMDB/bindings/go
-//	CGO_CFLAGS="-I$PREFIX/include/dislmdb" \
+//	CC=clang CGO_CFLAGS="-I$PREFIX/include/dislmdb" \
 //	CGO_LDFLAGS="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib" go build ./...
 //
 // The repo-relative paths below do not exist inside the module cache and are

@@ -75,6 +75,9 @@ bindings/python/*.egg-info/
 bindings/python/build/
 bindings/python/dislmdb/_lib/
 bindings/ts/_lib/
+bindings/python/LICENSE
+bindings/ts/LICENSE
+bindings/python/dist/
 bindings/rust/target/
 
 # Package files

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,9 @@ version = "0.1.0"
 description = "Secure, typed ctypes bindings for DisLMDB (distributed LMDB)"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { file = "../../LICENSE" }
+# Proprietary (see LICENSE, copied in by `make stage-bindings`).
+license = "LicenseRef-DisLMDB-Commercial"
+license-files = ["LICENSE"]
 authors = [{ name = "David Harmon, The Mapleseed Inc." }]
 dependencies = []
 classifiers = [

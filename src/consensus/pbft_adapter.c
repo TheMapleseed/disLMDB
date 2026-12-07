@@ -10,6 +10,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 
 #include "dislmdb_errors.h"
 #include "dislmdb_crypto.h"
@@ -531,18 +533,37 @@ int dislmdb_pbft_propose_transaction(DISLMDB_txn *txn)
     return DISLMDB_SUCCESS;
 }
 
+static bool is_ip_literal(const char *host)
+{
+    struct in_addr a4;
+    struct in6_addr a6;
+    return host && host[0] != '\0' &&
+           (inet_pton(AF_INET, host, &a4) == 1 || inet_pton(AF_INET6, host, &a6) == 1);
+}
+
+/*
+ * The seed entry is this peer only if the advertised listen port matches and
+ * the hosts do not provably differ (a DNS-named seed cannot be compared).
+ * Several peers may share a host, or share a port across hosts.
+ */
 static void replace_seed_node_id(DISLMDB_env *env, const char *real_id,
                                  const char *hostname, uint16_t port)
 {
+    if (port == 0) {
+        return;
+    }
     pthread_mutex_lock(&env->nodes_mutex);
     for (uint32_t i = 0; i < env->node_count; i++) {
         if (strncmp(env->nodes[i].node_id, "seed-", 5) != 0) {
             continue;
         }
-        bool same_host = (hostname && hostname[0] != '\0' &&
-                          strcmp(env->nodes[i].hostname, hostname) == 0);
-        bool same_port = (port != 0 && env->nodes[i].port == port);
-        if (same_host || same_port || env->nodes[i].port == port) {
+        if (env->nodes[i].port != port) {
+            continue;
+        }
+        bool hosts_differ = hostname && is_ip_literal(hostname) &&
+                            is_ip_literal(env->nodes[i].hostname) &&
+                            strcmp(env->nodes[i].hostname, hostname) != 0;
+        if (!hosts_differ) {
             strncpy(env->nodes[i].node_id, real_id, sizeof(env->nodes[i].node_id) - 1);
             env->nodes[i].node_id[sizeof(env->nodes[i].node_id) - 1] = '\0';
             if (hostname && hostname[0] != '\0') {

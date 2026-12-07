@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+# Clang only: GCC is never used (the Makefile and CMake reject it).
+env:
+  CC: clang
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -46,7 +50,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential pkg-config uuid-dev \
+          sudo apt-get install -y -qq clang make pkg-config uuid-dev \
             libssl-dev zlib1g-dev
 
       - name: Build and test
@@ -79,16 +83,22 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # placeholder-replaced-below
-        with:
-          path: dist
-          pattern: dist-*
-          merge-multiple: true
+      # gh (preinstalled on the runner) instead of a third-party action.
+      - name: Download build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dl dist
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'dist-*' --dir dl
+          find dl -type f -exec mv {} dist/ \;
+          (cd dist && for f in *.tar.gz; do shasum -a 256 -c "$f.sha256"; done)
 
       - name: Source archive
         run: |

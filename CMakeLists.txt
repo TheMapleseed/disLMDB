@@ -11,6 +11,14 @@ foreach(_part MAJOR MINOR PATCH)
     endif()
     set(DISLMDB_VERSION_${_part} "${_value}")
 endforeach()
+# Clang only: prefer clang unless a compiler was chosen explicitly (checked
+# again after project()).
+if(NOT DEFINED CMAKE_C_COMPILER AND NOT DEFINED ENV{CC})
+    find_program(DISLMDB_CLANG NAMES clang)
+    if(DISLMDB_CLANG)
+        set(CMAKE_C_COMPILER "${DISLMDB_CLANG}")
+    endif()
+endif()
 project(DisLMDB
     VERSION ${DISLMDB_VERSION_MAJOR}.${DISLMDB_VERSION_MINOR}.${DISLMDB_VERSION_PATCH}
     LANGUAGES C)
@@ -47,22 +55,25 @@ set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-if(CMAKE_C_COMPILER_ID MATCHES "Clang")
-    set(USING_CLANG TRUE)
-elseif(CMAKE_C_COMPILER_ID MATCHES "GNU")
-    set(USING_GCC TRUE)
-elseif(CMAKE_C_COMPILER_ID MATCHES "MSVC")
-    set(USING_MSVC TRUE)
+# Clang only (Clang and AppleClang). GCC and others are rejected.
+if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR
+        "DisLMDB builds with Clang only; got ${CMAKE_C_COMPILER_ID}. "
+        "Configure with -DCMAKE_C_COMPILER=clang (or CC=clang).")
 endif()
+set(USING_CLANG TRUE)
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
     add_compile_options(-Werror)
 endif()
 
-if(USING_CLANG)
-    # Scoped to DisLMDB targets only (not vendored LMDB)
-    set(DISLMDB_EXTRA_WARNINGS
+# Scoped to DisLMDB targets only (not vendored LMDB). Apple Clang and LLVM
+# Clang differ in which flags exist, and an unknown flag is an error under
+# -Werror, so only the flags this compiler accepts are used.
+include(CheckCCompilerFlag)
+set(DISLMDB_EXTRA_WARNINGS)
+foreach(_flag
         -Wno-padded
         -Wno-reserved-id-macro
         -Wno-documentation-unknown-command
@@ -71,23 +82,18 @@ if(USING_CLANG)
         -Wno-c++98-compat
         -Wno-c++98-compat-pedantic
         -Wno-unsafe-buffer-usage
-        -Wno-disabled-macro-expansion
-    )
-elseif(USING_GCC)
-    set(DISLMDB_EXTRA_WARNINGS
-        -Wcast-qual
-        -Wconversion
-        -Wformat=2
-        -Wundef
-    )
-endif()
+        -Wno-disabled-macro-expansion)
+    string(MAKE_C_IDENTIFIER "DISLMDB_HAS${_flag}" _var)
+    check_c_compiler_flag("${_flag}" ${_var})
+    if(${_var})
+        list(APPEND DISLMDB_EXTRA_WARNINGS "${_flag}")
+    endif()
+endforeach()
 
 option(ENABLE_SANITIZER "Enable sanitizers for debugging" OFF)
 if(ENABLE_SANITIZER)
-    if(USING_CLANG OR USING_GCC)
-        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
-        add_link_options(-fsanitize=address,undefined)
-    endif()
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
 endif()
 
 option(DISLMDB_USE_OPENSSL "Use OpenSSL for hash/HMAC (non-Apple hosts)" OFF)
@@ -432,6 +438,10 @@ add_executable(test_raft_fault tests/integration/test_raft_fault.c)
 target_link_libraries(test_raft_fault dislmdb)
 add_test(NAME integration_raft_fault COMMAND test_raft_fault WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
+add_executable(test_raft_leader_kill tests/integration/test_raft_leader_kill.c)
+target_link_libraries(test_raft_leader_kill dislmdb)
+add_test(NAME integration_raft_leader_kill COMMAND test_raft_leader_kill WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
 add_executable(test_raft_stage tests/integration/test_raft_stage.c)
 target_link_libraries(test_raft_stage dislmdb)
 add_test(NAME integration_raft_stage COMMAND test_raft_stage WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -489,7 +499,7 @@ add_custom_target(check
             test_raft_learner test_multikey_txn test_index_versioned
             test_index_query test_connect_churn_quic test_quic_pki_reject
             test_geo_regions test_slo_baseline test_raft_both
-            test_raft_mtls test_raft_mtls_tcp test_raft_fault test_raft_stage
+            test_raft_mtls test_raft_mtls_tcp test_raft_fault test_raft_leader_kill test_raft_stage
             test_raft_membership_it test_raft_leave test_pbft_viewchange
             test_fault_tolerance e2e_runner
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}

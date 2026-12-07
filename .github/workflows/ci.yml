@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# Clang only: GCC is never used (the Makefile and CMake reject it). cgo uses
+# $CC; Rust links through clang.
+env:
+  CC: clang
+  RUSTFLAGS: -C linker=clang
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -33,7 +39,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential pkg-config cmake \
+          sudo apt-get install -y -qq clang make pkg-config cmake \
             uuid-dev libssl-dev zlib1g-dev
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -88,7 +94,7 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential uuid-dev libssl-dev zlib1g-dev
+          sudo apt-get install -y -qq clang make uuid-dev libssl-dev zlib1g-dev
 
       # node:ffi needs Node >= 26.1 (experimental).
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

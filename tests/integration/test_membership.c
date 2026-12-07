@@ -55,6 +55,17 @@ int main(void)
     nodes[1].port = 19878;
     strncpy(nodes[1].node_id, "replica-c", sizeof(nodes[1].node_id) - 1);
 
+    /* Growing past one peer without a cluster key is refused (unauthenticated
+     * wire + PBFT MACs). */
+    EXPECT_EQ_INT(&ctx, "reconfigure_needs_key",
+                  dislmdb_reconfigure_replicas(env, nodes, 2), DISLMDB_ERR_AUTH_FAILED);
+
+    static const uint8_t cluster_key[32] = {
+        0x6d, 0x65, 0x6d, 0x62, 0x65, 0x72, 0x73, 0x68, 0x69, 0x70, 0x2d, 0x74,
+        0x65, 0x73, 0x74, 0x2d, 0x6b, 0x65, 0x79, 0x2d, 0x30, 0x31, 0x32, 0x33,
+        0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62};
+    EXPECT_EQ_INT(&ctx, "set_cluster_key", dislmdb_set_cluster_key(env, cluster_key), 0);
+
     int rrc = dislmdb_reconfigure_replicas(env, nodes, 2);
     EXPECT_TRUE(&ctx, "reconfigure", rrc == DISLMDB_SUCCESS || rrc == DISLMDB_ERR_CONNECTION
                 || rrc == DISLMDB_ERR_NODE_UNREACHABLE || rrc == DISLMDB_ERR_NODE_EXISTS);

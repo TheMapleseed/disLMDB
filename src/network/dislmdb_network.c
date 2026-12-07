@@ -885,6 +885,104 @@ static int outbox_enqueue_locked(network_context *ctx, int idx,
  */
 static bool outbox_drain(network_context *ctx, int idx, uint32_t max_frames);
 
+static uint32_t recount_active_connections_locked(const network_context *ctx);
+
+/** Move queued frames (ownership included) from @p src to @p dst. Caller holds ctx->lock. */
+static void outbox_move_locked(network_context *ctx, net_connection *dst, net_connection *src)
+{
+    while (src->outbox_count > 0) {
+        uint32_t s = src->outbox_head;
+        src->outbox_head = (src->outbox_head + 1u) % NET_OUTBOX_CAP;
+        src->outbox_count--;
+        if (!src->outbox[s].in_use) {
+            continue;
+        }
+        src->outbox[s].in_use = false;
+        if (dst->outbox_count >= NET_OUTBOX_CAP) {
+            dislmdb_network_free_message(&src->outbox[s].msg);
+            ctx->stats.outbox_dropped++;
+            ctx->stats.total_errors++;
+        } else {
+            uint32_t d = (dst->outbox_head + dst->outbox_count) % NET_OUTBOX_CAP;
+            dst->outbox[d].msg = src->outbox[s].msg;
+            dst->outbox[d].in_use = true;
+            dst->outbox_count++;
+        }
+        memset(&src->outbox[s].msg, 0, sizeof(src->outbox[s].msg));
+    }
+    src->outbox_head = 0;
+}
+
+/**
+ * Fold idle slots already labeled @p sender_id into the authenticated stream
+ * slot @p idx, so the reconnect target, UDP signalling path, DQGM session and
+ * queued frames follow the proven connection. Slots that own a stream or have
+ * a dial/handshake in flight are left alone. Caller holds ctx->lock.
+ */
+static void conn_adopt_placeholders_locked(network_context *ctx, int idx,
+                                           const char *sender_id)
+{
+    net_connection *dst = &ctx->connections[idx];
+    bool folded = false;
+    for (int j = 0; j < ctx->conn_cap; j++) {
+        if (j == idx || !ctx->connections[j].in_use) {
+            continue;
+        }
+        net_connection *src = &ctx->connections[j];
+        if (strncmp(src->info.node_id, sender_id, 63) != 0) {
+            continue;
+        }
+        if (conn_tcp_fd(ctx, j) >= 0 || src->hs_inflight ||
+            src->info.state == DISLMDB_CONNECTION_CONNECTING) {
+            continue;
+        }
+        if (src->outbound) {
+            dst->outbound = true;
+            if (src->info.hostname[0] != '\0') {
+                strncpy(dst->info.hostname, src->info.hostname,
+                        sizeof(dst->info.hostname) - 1);
+                dst->info.hostname[sizeof(dst->info.hostname) - 1] = '\0';
+            }
+        }
+        if (dst->listen_port == 0 && src->listen_port != 0) {
+            dst->listen_port = src->listen_port;
+            dst->info.port = src->listen_port;
+        }
+        if (src->peer_cid_bound && !dst->peer_cid_bound) {
+            dst->peer_dgram_cid = src->peer_dgram_cid;
+            dst->peer_cid_bound = true;
+            dst->peer_last_pkt = src->peer_last_pkt;
+            dst->peer_pkt_seen = src->peer_pkt_seen;
+            dst->local_acked_pkt = src->local_acked_pkt;
+        }
+        if (dst->peer_region[0] == '\0') {
+            memcpy(dst->peer_region, src->peer_region, sizeof(dst->peer_region));
+        }
+        if (dst->peer_locality[0] == '\0') {
+            memcpy(dst->peer_locality, src->peer_locality, sizeof(dst->peer_locality));
+        }
+        dst->peer_voting = src->peer_voting;
+        dst->info.peer_voting = src->info.peer_voting;
+        dst->hello_reengage = dst->hello_reengage || src->hello_reengage;
+        if (dst->rtt_ewma_ms == 0) {
+            dst->rtt_ewma_ms = src->rtt_ewma_ms;
+        }
+        if (src->last_tcp_attempt_ms > dst->last_tcp_attempt_ms) {
+            dst->last_tcp_attempt_ms = src->last_tcp_attempt_ms;
+        }
+        outbox_move_locked(ctx, dst, src);
+        /* Placeholder fd is -1 or the shared UDP socket: never close it here. */
+        src->fd = -1;
+        src->tls = NULL;
+        src->info.state = DISLMDB_CONNECTION_CLOSED;
+        src->in_use = false;
+        folded = true;
+    }
+    if (folded) {
+        ctx->stats.active_connections = recount_active_connections_locked(ctx);
+    }
+}
+
 /**
  * Pin connection slot node_id to first non-empty sender_id, then reject spoofs.
  * Caller must hold ctx->lock. Empty sender_id is allowed (no pin change).
@@ -902,6 +1000,9 @@ static bool conn_accept_sender(network_context *ctx, int idx, const char *sender
     if (cid[0] == '\0' || strncmp(cid, "seed-", 5) == 0) {
         strncpy(cid, sender_id, cap - 1);
         cid[cap - 1] = '\0';
+        if (conn_tcp_fd(ctx, idx) >= 0) {
+            conn_adopt_placeholders_locked(ctx, idx, sender_id);
+        }
         return true;
     }
     if (strncmp(cid, sender_id, 63) != 0) {
@@ -1400,33 +1501,24 @@ static int attach_server_tls(network_context *ctx, int fd, dislmdb_mtls_session 
                              const char *hostbuf, uint16_t peer_port)
 {
     pthread_mutex_lock(&ctx->lock);
-    int idx = -1;
-    for (int i = 0; i < ctx->conn_cap; i++) {
-        if (!ctx->connections[i].in_use) {
-            continue;
-        }
-        if (strcmp(ctx->connections[i].info.hostname, hostbuf) != 0) {
-            continue;
-        }
-        if (ctx->connections[i].fd == ctx->udp_fd || ctx->connections[i].fd < 0) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx < 0) {
-        idx = alloc_conn(ctx);
-        if (idx >= 0) {
-            ctx->stats.active_connections++;
-            ctx->stats.total_connections++;
-        }
-    }
+    /*
+     * The accepted peer is unidentified until its first authenticated frame,
+     * and several peers may share one host (NAT, containers, loopback). The
+     * stream therefore gets its own unlabeled slot; conn_accept_sender() pins
+     * the identity and folds in any idle placeholder for that exact peer.
+     */
+    int idx = alloc_conn(ctx);
     if (idx >= 0) {
+        ctx->stats.active_connections++;
+        ctx->stats.total_connections++;
         ensure_io_lock(&ctx->connections[idx]);
         ctx->connections[idx].fd = fd;
         ctx->connections[idx].tls = tls;
         ctx->connections[idx].hs_inflight = false;
         ctx->connections[idx].info.state = DISLMDB_CONNECTION_CONNECTED;
         ctx->connections[idx].info.connect_time = dislmdb_get_time_ms();
+        ctx->connections[idx].info.last_activity_time =
+            ctx->connections[idx].info.connect_time;
         strncpy(ctx->connections[idx].info.hostname, hostbuf,
                 sizeof(ctx->connections[idx].info.hostname) - 1);
         ctx->connections[idx].info.port = peer_port;
@@ -2891,6 +2983,7 @@ static void *network_thread(void *arg)
                             idx = find_conn_by_id(ctx, msg.header.sender_id);
                         }
                         if (idx < 0) {
+                            int host_only = -1;
                             for (int i = 0; i < ctx->conn_cap; i++) {
                                 if (!ctx->connections[i].in_use) {
                                     continue;
@@ -2905,12 +2998,23 @@ static void *network_thread(void *arg)
                                     idx = i;
                                     break;
                                 }
-                                /* BOTH: hostname match is enough once TCP exists */
-                                if (ctx->transport == DISLMDB_TRANSPORT_BOTH &&
+                                /*
+                                 * BOTH: hostname match is enough once TCP exists, but
+                                 * find_conn_by_id already missed, so a slot pinned to
+                                 * another real id belongs to a co-hosted peer.
+                                 */
+                                const char *lbl = ctx->connections[i].info.node_id;
+                                bool foreign = msg.header.sender_id[0] != '\0' &&
+                                               lbl[0] != '\0' &&
+                                               strncmp(lbl, "seed-", 5) != 0;
+                                if (host_only < 0 && !foreign &&
+                                    ctx->transport == DISLMDB_TRANSPORT_BOTH &&
                                     conn_tcp_fd(ctx, i) >= 0) {
-                                    idx = i;
-                                    break;
+                                    host_only = i;
                                 }
+                            }
+                            if (idx < 0) {
+                                idx = host_only;
                             }
                         }
                         if (idx < 0) {
@@ -4102,17 +4206,20 @@ int dislmdb_network_bind_peer_id(DISLMDB_env *env,
         idx = find_conn_by_id(ctx, old_or_empty);
     }
     if (idx < 0) {
-        /* Match any seed-* or empty-id live connection */
+        idx = find_conn_by_id(ctx, real_node_id);
+    }
+    if (idx < 0 && listen_port != 0) {
+        /*
+         * An unpinned seed-* / empty slot is only this peer's if it was dialed
+         * at the advertised listen port; any other one may be a co-hosted peer.
+         */
         for (int i = 0; i < ctx->conn_cap; i++) {
             if (!ctx->connections[i].in_use) {
                 continue;
             }
             const char *cid = ctx->connections[i].info.node_id;
-            if (cid[0] == '\0' || strncmp(cid, "seed-", 5) == 0) {
-                idx = i;
-                break;
-            }
-            if (strncmp(cid, real_node_id, 63) == 0) {
+            if ((cid[0] == '\0' || strncmp(cid, "seed-", 5) == 0) &&
+                ctx->connections[i].listen_port == listen_port) {
                 idx = i;
                 break;
             }

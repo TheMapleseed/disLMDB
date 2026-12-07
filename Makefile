@@ -3,8 +3,15 @@
 # Hash/HMAC: Apple CommonCrypto on Darwin, OpenSSL libcrypto elsewhere.
 # `make` / `make all` builds libraries, examples, and runs the full test suite.
 
-CC       ?= clang
-# C23 spelling: GCC < 14 only knows -std=c2x (same language level for our use).
+# Clang only. GCC is rejected: it is not a supported toolchain for this tree.
+# (`?=` cannot be used here: make predefines CC=cc.)
+ifeq ($(origin CC),default)
+CC       := clang
+endif
+ifeq ($(findstring clang,$(shell $(CC) --version 2>/dev/null)),)
+$(error DisLMDB builds with Clang only; '$(CC)' is not Clang (try: make CC=clang))
+endif
+# C23 spelling: Clang < 18 only knows -std=c2x (same language level for our use).
 # Override with `make STD=-std=...` if needed.
 ifeq ($(origin STD),undefined)
 STD      := $(shell printf 'int main(void){return 0;}\n' | $(CC) -std=c23 -x c -fsyntax-only - >/dev/null 2>&1 && echo -std=c23 || echo -std=c2x)
@@ -20,8 +27,13 @@ LIBS     ?= -lpthread -lz
 MBEDTLS_DIR := third_party/mbedtls
 # The static Mbed TLS archives are linked into libdislmdb.so, so they MUST be
 # position independent: Mbed TLS's own default (-O2, no -fPIC) yields wrong
-# code at runtime on Linux (X25519 mismatch under GCC's default -fPIE).
+# code at runtime on Linux (X25519 mismatch with -fPIE-by-default toolchains).
 MBEDTLS_CFLAGS ?= -O2 -fPIC
+# Mbed TLS's TLS 1.3 label tables are intentionally not NUL-terminated; newer
+# Clang flags them (-Wunterminated-string-initialization). Silence only that,
+# only for the vendored code, only where the compiler knows the flag.
+MBEDTLS_WARNING_CFLAGS := -Wall -Wextra -Wformat=2 -Wno-format-nonliteral \
+  $(shell printf '' | $(CC) -Werror -Wno-unterminated-string-initialization -x c -fsyntax-only - >/dev/null 2>&1 && echo -Wno-unterminated-string-initialization)
 MBEDTLS_LIBDIR := $(MBEDTLS_DIR)/library
 MBEDTLS_LIBS := \
   $(MBEDTLS_LIBDIR)/libmbedtls.a \
@@ -55,7 +67,7 @@ ifeq ($(UNAME_S),Darwin)
   SOLINK :=
 else
   LIBS += -luuid -lcrypto
-  # _GNU_SOURCE: strict -std=c2x hides POSIX/glibc declarations (strnlen,
+  # _GNU_SOURCE: strict -std=c23 hides POSIX/glibc declarations (strnlen,
   # strtok_r, clock_gettime, getaddrinfo, nanosleep, syscall, ...).
   CPPFLAGS := $(filter-out -DDISLMDB_USE_COMMONCRYPTO,$(CPPFLAGS)) -DDISLMDB_USE_OPENSSL \
               -D_GNU_SOURCE
@@ -157,6 +169,7 @@ INTEGRATION_TESTS := \
   $(BINDIR)/test_raft_wal \
   $(BINDIR)/test_raft_wal_chaos \
   $(BINDIR)/test_raft_fault \
+  $(BINDIR)/test_raft_leader_kill \
   $(BINDIR)/test_raft_stage \
   $(BINDIR)/test_raft_membership_it \
   $(BINDIR)/test_raft_leave \
@@ -187,7 +200,8 @@ $(MBEDTLS_LIBS):
 	@test -d $(MBEDTLS_DIR)/library || { \
 	  echo "error: missing $(MBEDTLS_DIR) — vendor Mbed TLS 3.6+ under third_party/mbedtls"; \
 	  exit 1; }
-	$(MAKE) -C $(MBEDTLS_LIBDIR) CFLAGS="$(MBEDTLS_CFLAGS)" \
+	$(MAKE) -C $(MBEDTLS_LIBDIR) CC="$(CC)" CFLAGS="$(MBEDTLS_CFLAGS)" \
+	  WARNING_CFLAGS="$(MBEDTLS_WARNING_CFLAGS)" \
 	  libmbedtls.a libmbedx509.a libmbedcrypto.a
 
 $(OBJDIR)/src/mdb.o $(OBJDIR)/src/midl.o: CPPFLAGS += -w
@@ -407,6 +421,10 @@ $(BINDIR)/test_raft_fault: tests/integration/test_raft_fault.c $(LIBDIR)/libdisl
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ -L$(LIBDIR) -ldislmdb $(LIBS) \
 	  -Wl,-rpath,$(abspath $(LIBDIR))
 
+$(BINDIR)/test_raft_leader_kill: tests/integration/test_raft_leader_kill.c $(LIBDIR)/libdislmdb.$(SHARED_EXT) | dirs
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ -L$(LIBDIR) -ldislmdb $(LIBS) \
+	  -Wl,-rpath,$(abspath $(LIBDIR))
+
 $(BINDIR)/test_raft_stage: tests/integration/test_raft_stage.c $(LIBDIR)/libdislmdb.$(SHARED_EXT) | dirs
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ -L$(LIBDIR) -ldislmdb $(LIBS) \
 	  -Wl,-rpath,$(abspath $(LIBDIR))
@@ -499,6 +517,7 @@ integration: $(INTEGRATION_TESTS) $(BASIC_TEST)
 	@cd $(BUILD) && ./bin/test_raft_wal
 	@cd $(BUILD) && ./bin/test_raft_wal_chaos
 	@cd $(BUILD) && ./bin/test_raft_fault
+	@cd $(BUILD) && ./bin/test_raft_leader_kill
 	@cd $(BUILD) && ./bin/test_raft_stage
 	@cd $(BUILD) && ./bin/test_raft_membership_it
 	@cd $(BUILD) && ./bin/test_raft_leave
@@ -636,6 +655,8 @@ stage-bindings: lib
 	install -d bindings/python/dislmdb/_lib bindings/ts/_lib
 	install -m 0755 $(LIBDIR)/libdislmdb.$(SHARED_EXT) bindings/python/dislmdb/_lib/
 	install -m 0755 $(LIBDIR)/libdislmdb.$(SHARED_EXT) bindings/ts/_lib/
+	install -m 0644 LICENSE bindings/python/LICENSE
+	install -m 0644 LICENSE bindings/ts/LICENSE
 
 # High-level Rust binding (edition 2024); requires `make lib` first
 rust-bindings: lib
@@ -644,7 +665,7 @@ rust-bindings: lib
 # Thin Go cgo binding; requires `make lib` first (soft-skip if go missing)
 go-bindings: lib
 	@if command -v go >/dev/null 2>&1; then \
-	  cd bindings/go && go test; \
+	  cd bindings/go && CC="$(CC)" go test; \
 	else \
 	  echo "go-bindings: go toolchain not found — skipped (bindings/go sources still present)"; \
 	fi
